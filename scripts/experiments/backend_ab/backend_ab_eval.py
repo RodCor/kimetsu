@@ -20,9 +20,16 @@ import sys
 import tempfile
 import time
 
-SCRIPTS_DIR = Path(
-    os.environ.get("KIMETSU_SCRIPTS_DIR", "/workspace/fuse/e0s/kimetsu/scripts")
-)
+def _default_scripts_dir() -> Path:
+    """scripts/ in this repo; this file lives in scripts/experiments/backend_ab/."""
+    here = Path(__file__).resolve().parent
+    for cand in (here, *here.parents):
+        if (cand / "retrieval_eval.py").is_file():
+            return cand
+    return here.parents[1]
+
+
+SCRIPTS_DIR = Path(os.environ.get("KIMETSU_SCRIPTS_DIR", str(_default_scripts_dir())))
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
