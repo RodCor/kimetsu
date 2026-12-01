@@ -1,0 +1,43 @@
+# First six lines of each backend-ab run log (start line plus binary/data/eval sha lines).
+# Successful-run headers are from the logs that produced the committed results.
+# Died/stalled attempts are disclosure only; their results are not committed.
+
+## Successful locomo-conv26 run (run_conv26.log)
+[2026-11-28 17:51:31 UTC] backend-ab conv26 start pid=131094 nice=0
+  binary: /workspace/fuse/e0s/bin/kimetsu-e0s sha256=262f17def1cfd67f07aaec325a2f2d23aa058d393adefc463d4bfc4c33391985
+  data:   /workspace/fuse/e0/data/locomo-conv26.json sha256=a996cc78f35f78d24114800636e4a2425ddf60639254532bfacff35a2013dcd7
+  eval:   /workspace/fuse/backend-ab/backend_ab_eval.py sha256=dbdb3ecc7f86f1ad60921b1afe5f075ef44c1b0f90d531cfae68c0505c1c04b6
+  memcap: /workspace/fuse/e0s/memcap.py (5 GiB, nice 19)
+[2026-11-28 14:51:32 -0300] run1/locomo-conv26 start (MemAvailable 2991 MiB)
+
+## locomo-conv26 died attempt, 2026-11-27 (run_conv26.died-20261127.log); eval sha e61b45e2, earlier than the reported dbdb3ecc
+[2026-11-27 17:28:04 UTC] backend-ab conv26 start pid=1162090 nice=0
+  binary: /workspace/fuse/e0s/bin/kimetsu-e0s sha256=262f17def1cfd67f07aaec325a2f2d23aa058d393adefc463d4bfc4c33391985
+  data:   /workspace/fuse/e0/data/locomo-conv26.json sha256=a996cc78f35f78d24114800636e4a2425ddf60639254532bfacff35a2013dcd7
+  eval:   /workspace/fuse/backend-ab/backend_ab_eval.py sha256=e61b45e2d0f732f3c27d8240a42f653910d66f7fc6e05d9a15e994293f5375b6
+  memcap: /workspace/fuse/e0s/memcap.py (5 GiB, nice 19)
+[2026-11-27 14:28:04 -0300] run1/locomo-conv26 start (MemAvailable 12854 MiB)
+
+## locomo-conv26 stalled attempt, 2026-11-28 (run_conv26.stalled-20261128.log); same binary, data, and eval dbdb3ecc as the reported run
+[2026-11-28 00:11:32 UTC] backend-ab conv26 start pid=8652 nice=0
+  binary: /workspace/fuse/e0s/bin/kimetsu-e0s sha256=262f17def1cfd67f07aaec325a2f2d23aa058d393adefc463d4bfc4c33391985
+  data:   /workspace/fuse/e0/data/locomo-conv26.json sha256=a996cc78f35f78d24114800636e4a2425ddf60639254532bfacff35a2013dcd7
+  eval:   /workspace/fuse/backend-ab/backend_ab_eval.py sha256=dbdb3ecc7f86f1ad60921b1afe5f075ef44c1b0f90d531cfae68c0505c1c04b6
+  memcap: /workspace/fuse/e0s/memcap.py (5 GiB, nice 19)
+[2026-11-27 21:11:32 -0300] run1/locomo-conv26 start (MemAvailable 13534 MiB)
+
+## Successful lme-oracle run (run_lme.log); eval sha 5c371964
+[2026-11-30 18:51:56 UTC] backend-ab lme start pid=1717495 nice=0
+  binary: /workspace/fuse/e0s/bin/kimetsu-e0s sha256=262f17def1cfd67f07aaec325a2f2d23aa058d393adefc463d4bfc4c33391985
+  data:   /workspace/fuse/e0/data/lme-oracle.json sha256=1dcfd431b1a145d2a234e07d1a72f246fbc37019bb4e3409a6a191beb965b129
+  eval:   /workspace/fuse/backend-ab/backend_ab_eval.py sha256=5c371964c37b369bf53d63616ba30eb065e921da172252e33fcda2c485035fac
+  memcap: /workspace/fuse/e0s/memcap.py (5 GiB, nice 19)
+[2026-11-30 15:51:56 -0300] run1/lme-oracle start (MemAvailable 3008 MiB)
+
+## lme-oracle died attempt, 2026-11-29 (run_lme.died-20261129.log); eval sha dbdb3ecc; stall on q 81507db6
+[2026-11-29 14:58:56 UTC] backend-ab lme start pid=1538364 nice=0
+  binary: /workspace/fuse/e0s/bin/kimetsu-e0s sha256=262f17def1cfd67f07aaec325a2f2d23aa058d393adefc463d4bfc4c33391985
+  data:   /workspace/fuse/e0/data/lme-oracle.json sha256=1dcfd431b1a145d2a234e07d1a72f246fbc37019bb4e3409a6a191beb965b129
+  eval:   /workspace/fuse/backend-ab/backend_ab_eval.py sha256=dbdb3ecc7f86f1ad60921b1afe5f075ef44c1b0f90d531cfae68c0505c1c04b6
+  memcap: /workspace/fuse/e0s/memcap.py (5 GiB, nice 19)
+[2026-11-29 11:58:57 -0300] run1/lme-oracle start (MemAvailable 2810 MiB)

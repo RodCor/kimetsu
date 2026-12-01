@@ -63,3 +63,9 @@ target-linux/
 # Default data and output for scripts/experiments/e0s/run_e0s.sh.
 /e0-data/
 /e0s-results/
+
+# Default output for scripts/experiments/backend_ab/run_*.sh.
+/backend-ab-results/
+# Committed timing and resolved-config logs for this eval (global *.log would drop them).
+!/scripts/experiments/backend_ab/repro-81507db6/timed.log
+!/scripts/experiments/backend_ab/results/**/*.log

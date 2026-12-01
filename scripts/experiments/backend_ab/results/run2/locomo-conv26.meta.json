@@ -1,0 +1,14 @@
+{
+  "dataset": "locomo-conv26",
+  "questions": 199,
+  "rows": 597,
+  "rows_scored": 591,
+  "scorer": "scripts/retrieval_eval.py (retrieval-only, not an official judge)",
+  "exit": 0,
+  "wall_s": 46755.3,
+  "peak_child_rss_mib_rusage": 239.4,
+  "peak_self_rss_mib": 80.2,
+  "profile": "backend-ab",
+  "seed": null,
+  "seed_note": "no component takes a seed; PYTHONHASHSEED pinned by runner"
+}
