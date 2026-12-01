@@ -1,0 +1,180 @@
+{
+  "determinism": {
+    "compared_fields": [
+      "labels",
+      "rank",
+      "capsules",
+      "empty",
+      "excluded",
+      "error",
+      "skipped"
+    ],
+    "deterministic": false,
+    "per_arm": {
+      "flat_fill_to_cap": {
+        "changed": 51,
+        "only_run1": 0,
+        "only_run2": 0,
+        "total": 500
+      },
+      "graph_lite_fill_to_cap": {
+        "changed": 51,
+        "only_run1": 0,
+        "only_run2": 0,
+        "total": 500
+      },
+      "vector": {
+        "changed": 0,
+        "only_run1": 0,
+        "only_run2": 0,
+        "total": 500
+      }
+    },
+    "run1": "/workspace/fuse/backend-ab/results/run1/lme-oracle.jsonl",
+    "run2": "/workspace/fuse/backend-ab/results/run2/lme-oracle.jsonl",
+    "total_changed": 102
+  },
+  "run1": {
+    "flat_fill_to_cap": {
+      "capsule_hist_0_8": {
+        "0": 0,
+        "1": 0,
+        "2": 2,
+        "3": 1,
+        "4": 4,
+        "5": 2,
+        "6": 2,
+        "7": 7,
+        "8": 482
+      },
+      "empty": 0,
+      "empty_rate": 0.0,
+      "mean_capsules": 7.9,
+      "median_capsules": 8.0,
+      "mrr": 0.6495,
+      "n_all": 500,
+      "n_scored": 479,
+      "r1": 0.5136,
+      "r3": 0.7662,
+      "r8": 0.8789
+    },
+    "graph_lite_fill_to_cap": {
+      "capsule_hist_0_8": {
+        "0": 0,
+        "1": 0,
+        "2": 2,
+        "3": 1,
+        "4": 4,
+        "5": 2,
+        "6": 2,
+        "7": 7,
+        "8": 482
+      },
+      "empty": 0,
+      "empty_rate": 0.0,
+      "mean_capsules": 7.9,
+      "median_capsules": 8.0,
+      "mrr": 0.6486,
+      "n_all": 500,
+      "n_scored": 479,
+      "r1": 0.5136,
+      "r3": 0.7662,
+      "r8": 0.8747
+    },
+    "vector": {
+      "capsule_hist_0_8": {
+        "0": 0,
+        "1": 0,
+        "2": 2,
+        "3": 1,
+        "4": 4,
+        "5": 2,
+        "6": 2,
+        "7": 7,
+        "8": 482
+      },
+      "empty": 0,
+      "empty_rate": 0.0,
+      "mean_capsules": 7.9,
+      "median_capsules": 8.0,
+      "mrr": 0.589,
+      "n_all": 500,
+      "n_scored": 479,
+      "r1": 0.4113,
+      "r3": 0.7265,
+      "r8": 0.952
+    }
+  },
+  "run2": {
+    "flat_fill_to_cap": {
+      "capsule_hist_0_8": {
+        "0": 0,
+        "1": 0,
+        "2": 2,
+        "3": 1,
+        "4": 4,
+        "5": 2,
+        "6": 2,
+        "7": 7,
+        "8": 482
+      },
+      "empty": 0,
+      "empty_rate": 0.0,
+      "mean_capsules": 7.9,
+      "median_capsules": 8.0,
+      "mrr": 0.6536,
+      "n_all": 500,
+      "n_scored": 479,
+      "r1": 0.5177,
+      "r3": 0.7724,
+      "r8": 0.8831
+    },
+    "graph_lite_fill_to_cap": {
+      "capsule_hist_0_8": {
+        "0": 0,
+        "1": 0,
+        "2": 2,
+        "3": 1,
+        "4": 4,
+        "5": 2,
+        "6": 2,
+        "7": 7,
+        "8": 482
+      },
+      "empty": 0,
+      "empty_rate": 0.0,
+      "mean_capsules": 7.9,
+      "median_capsules": 8.0,
+      "mrr": 0.6526,
+      "n_all": 500,
+      "n_scored": 479,
+      "r1": 0.5177,
+      "r3": 0.7724,
+      "r8": 0.8789
+    },
+    "vector": {
+      "capsule_hist_0_8": {
+        "0": 0,
+        "1": 0,
+        "2": 2,
+        "3": 1,
+        "4": 4,
+        "5": 2,
+        "6": 2,
+        "7": 7,
+        "8": 482
+      },
+      "empty": 0,
+      "empty_rate": 0.0,
+      "mean_capsules": 7.9,
+      "median_capsules": 8.0,
+      "mrr": 0.589,
+      "n_all": 500,
+      "n_scored": 479,
+      "r1": 0.4113,
+      "r3": 0.7265,
+      "r8": 0.952
+    }
+  },
+  "scorer": "scripts/retrieval_eval.py (retrieval-only, not an official judge)"
+}

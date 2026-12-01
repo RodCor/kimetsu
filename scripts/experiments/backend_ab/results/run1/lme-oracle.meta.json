@@ -1,0 +1,15 @@
+{
+  "dataset": "lme-oracle",
+  "questions": 500,
+  "rows": 1500,
+  "rows_scored": 1437,
+  "scorer": "scripts/retrieval_eval.py (retrieval-only, not an official judge)",
+  "exit": 0,
+  "wall_s": 18109.6,
+  "peak_child_rss_mib_rusage": 273.4,
+  "peak_self_rss_mib": 54.2,
+  "profile": "backend-ab",
+  "seed": null,
+  "seed_note": "no component takes a seed; PYTHONHASHSEED pinned by runner",
+  "chunk_retries": []
+}
