@@ -245,6 +245,36 @@ def self_test() -> int:
     return 0
 
 
+CHUNK_ATTEMPTS = 3
+
+
+def evaluate_chunk(binary: str, questions: list[dict], tmp: Path, start: int, retries: list[dict]) -> int:
+    """Run one chunk; on an MCP timeout rerun the whole chunk from scratch.
+
+    A timeout never skips a question: the chunk is redone in full, every retry is
+    logged and recorded in meta, and the run fails after CHUNK_ATTEMPTS.
+    """
+    for attempt in range(1, CHUNK_ATTEMPTS + 1):
+        wall0, mono0 = time.time(), time.monotonic()
+        try:
+            return rs.evaluate(binary, questions, tmp)
+        except TimeoutError as exc:
+            event = {
+                "chunk": start,
+                "attempt": attempt,
+                "error": str(exc),
+                "at": time.strftime("%Y-%m-%d %H:%M:%S %z"),
+                "wall_s": round(time.time() - wall0, 1),
+                "monotonic_s": round(time.monotonic() - mono0, 1),
+            }
+            retries.append(event)
+            print(f"CHUNK TIMEOUT {json.dumps(event)}", file=sys.stderr, flush=True)
+            tmp.unlink(missing_ok=True)
+            if attempt == CHUNK_ATTEMPTS:
+                raise
+    raise AssertionError("unreachable")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run 2-arm storage.backend A/B eval")
     parser.add_argument("--self-test", action="store_true")
@@ -294,11 +324,12 @@ def main() -> int:
         chunk_dir.mkdir(exist_ok=True)
         rc = 0
         rows = []
+        retries: list[dict] = []
         for start in range(0, len(payload), args.chunk):
             part = chunk_dir / f"{start:05d}.jsonl"
             if not part.exists():
                 tmp = part.with_suffix(".tmp")
-                crc = rs.evaluate(binary, payload[start:start + args.chunk], tmp)
+                crc = evaluate_chunk(binary, payload[start:start + args.chunk], tmp, start, retries)
                 rc = rc or crc
                 tmp.replace(part)
             else:
@@ -327,6 +358,7 @@ def main() -> int:
         "profile": PROFILE_NAME,
         "seed": None,
         "seed_note": "no component takes a seed; PYTHONHASHSEED pinned by runner",
+        "chunk_retries": retries if args.chunk else [],
     }
     args.out.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2))
     print(json.dumps(meta))
