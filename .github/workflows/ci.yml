@@ -83,6 +83,13 @@ jobs:
           bash scripts/experiments/e0s/run_e0s.sh --self-test
           python3 scripts/experiments/e0s/fusion_attribution.py --self-test
           python3 scripts/experiments/e0s/summary_delta.py --self-test
+          python3 -m py_compile scripts/experiments/backend_ab/backend_ab_eval.py \
+            scripts/experiments/backend_ab/error_report.py \
+            scripts/experiments/backend_ab/repro-81507db6/timed.py
+          python3 scripts/experiments/backend_ab/backend_ab_eval.py --self-test
+          python3 scripts/experiments/backend_ab/error_report.py --self-test
+          bash scripts/experiments/backend_ab/run_conv26.sh --self-test
+          bash scripts/experiments/backend_ab/run_lme.sh --self-test
 
   fmt:
     name: rustfmt

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """2-arm storage.backend A/B eval (graph-lite vs flat) on fill_to_cap.
 
-Reuses scripts/retrieval_eval.py and scripts/retrieval_eval_profiles.py
-without modifying the pinned e0s worktree.
+Loads scripts/retrieval_eval.py and scripts/retrieval_eval_profiles.py
+from this repo (or from KIMETSU_SCRIPTS_DIR).
 """
 
 from __future__ import annotations
@@ -235,6 +235,41 @@ def diff_runs(run1_path: Path, run2_path: Path) -> dict:
     }
 
 
+def _summary_without_paths(report: dict) -> dict:
+    out = json.loads(json.dumps(report))
+    if "determinism" in out:
+        out["determinism"] = {
+            k: v for k, v in out["determinism"].items() if k not in {"run1", "run2"}
+        }
+    return out
+
+
+def check_committed_summaries() -> None:
+    """Regenerate committed summaries; they must match aside from box paths."""
+    here = Path(__file__).resolve().parent
+    cases = (
+        ("conv26-summary.json", "run1/locomo-conv26.jsonl", "run2/locomo-conv26.jsonl"),
+        ("lme-summary.json", "run1/lme-oracle.jsonl", "run2/lme-oracle.jsonl"),
+    )
+    for name, rel1, rel2 in cases:
+        committed = here / "results" / name
+        run1, run2 = here / "results" / rel1, here / "results" / rel2
+        if not committed.is_file() or not run1.is_file() or not run2.is_file():
+            continue
+        r1_rows = [json.loads(line) for line in run1.read_text().splitlines()]
+        r2_rows = [json.loads(line) for line in run2.read_text().splitlines()]
+        report = {
+            "scorer": "scripts/retrieval_eval.py (retrieval-only, not an official judge)",
+            "run1": summarize_rows(r1_rows),
+            "run2": summarize_rows(r2_rows),
+            "determinism": diff_runs(run1, run2),
+        }
+        expected = json.loads(committed.read_text())
+        got = _summary_without_paths(report)
+        want = _summary_without_paths(expected)
+        assert got == want, f"{name} --summarize-pair regen disagrees (ignoring path fields)"
+
+
 def self_test() -> int:
     chosen = build_profile()
     arms = dict((a, p) for a, p, _ in chosen["arms"])
@@ -248,6 +283,7 @@ def self_test() -> int:
     assert arms["graph_lite_fill_to_cap"]["storage.backend"] == '"graph-lite"'
     assert arms["flat_fill_to_cap"]["storage.backend"] == '"flat"'
     assert arms["flat_fill_to_cap"]["broker.rerank_min_score"] == "0.0"
+    check_committed_summaries()
     print("backend_ab_eval self-test ok")
     return 0
 
