@@ -185,20 +185,12 @@ fn cmd_join(args: NetworkJoinArgs) -> Result<(), String> {
     let dir = state_dir(args.state_dir.as_deref())?;
     let code = match args.code {
         Some(code) => code,
-        None if io::stdin().is_terminal() => rpassword::prompt_password("Network join code: ")
-            .map_err(|err| format!("could not read the network join code: {err}"))?,
         None => {
-            const MAX_JOIN_CODE_BYTES: u64 = 256 * 1024;
-            let mut code = String::new();
-            io::stdin()
-                .lock()
-                .take(MAX_JOIN_CODE_BYTES + 1)
-                .read_line(&mut code)
-                .map_err(|err| format!("could not read the network join code: {err}"))?;
-            if code.len() as u64 > MAX_JOIN_CODE_BYTES {
-                return Err("network join code is too long".into());
-            }
-            code
+            let stdin = io::stdin();
+            let prompted = stdin
+                .is_terminal()
+                .then(|| rpassword::prompt_password("Network join code: "));
+            read_join_code(prompted, stdin.lock())?
         }
     };
     let group = join(&dir, code.trim())?;
@@ -212,6 +204,30 @@ fn cmd_join(args: NetworkJoinArgs) -> Result<(), String> {
         println!("Run `kimetsu network share` to send, or `kimetsu network request` to fetch.");
     }
     Ok(())
+}
+
+fn read_join_code(
+    prompted: Option<io::Result<String>>,
+    input: impl BufRead,
+) -> Result<String, String> {
+    if let Some(result) = prompted {
+        match result {
+            Ok(code) => return Ok(code),
+            Err(_) => eprintln!(
+                "Hidden input unavailable. Enter the network join code (input may be visible):"
+            ),
+        }
+    }
+    const MAX_JOIN_CODE_BYTES: u64 = 256 * 1024;
+    let mut code = String::new();
+    input
+        .take(MAX_JOIN_CODE_BYTES + 1)
+        .read_line(&mut code)
+        .map_err(|err| format!("could not read the network join code: {err}"))?;
+    if code.len() as u64 > MAX_JOIN_CODE_BYTES {
+        return Err("network join code is too long".into());
+    }
+    Ok(code)
 }
 
 fn cmd_status(args: NetworkStatusArgs) -> Result<(), String> {
@@ -992,6 +1008,16 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_falls_back_to_stdin_when_hidden_input_fails() {
+        let prompt_error = io::Error::new(io::ErrorKind::Unsupported, "no console");
+        let stdin = &b"invite-code\nignored\n"[..];
+        assert_eq!(
+            read_join_code(Some(Err(prompt_error)), stdin).unwrap(),
+            "invite-code\n"
+        );
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
