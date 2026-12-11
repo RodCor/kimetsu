@@ -23,7 +23,7 @@ insecure-relay = ["iroh/test-utils", "iroh-relay/test-utils"]
 
 [dependencies]
 blake3.workspace = true
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 getrandom = { version = "0.3", features = ["std"] }
 iroh = "1.4.1"
 iroh-mdns-address-lookup = "0.6.1"
