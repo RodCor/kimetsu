@@ -699,6 +699,7 @@ impl ToolRuntime {
         let full = self.repo_root.join(repo_path);
         let canonical = full.canonicalize()?;
         ensure_inside(&self.repo_root, &canonical)?;
+        reject_protected_repo_path(&path_to_repo_rel(&self.repo_root, &canonical)?)?;
         Ok(canonical)
     }
 
@@ -1641,6 +1642,33 @@ mod tests {
         );
         fs::remove_dir_all(root).ok();
         fs::remove_file(outside).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn read_tools_reject_symlink_alias_of_protected_file() {
+        let root = temp_project();
+        let target = root.join(".env");
+        fs::write(&target, "protected fixture\n").expect("write fixture");
+        create_file_symlink(&target, &root.join("alias.txt")).expect("create symlink");
+        let mut runtime = ToolRuntime::new(&root, RunId::new()).expect("runtime");
+
+        let err = runtime
+            .read_file(ReadFileInput {
+                path: "alias.txt".into(),
+                max_bytes: None,
+            })
+            .expect_err("byte read must reject the protected target");
+        assert!(err.to_string().contains("protected_path"));
+        let err = runtime
+            .read_file_lines(ReadFileLinesInput {
+                path: "alias.txt".into(),
+                offset: 1,
+                limit: 1,
+            })
+            .expect_err("line read must reject the protected target");
+        assert!(err.to_string().contains("protected_path"));
+        fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[cfg(unix)]
