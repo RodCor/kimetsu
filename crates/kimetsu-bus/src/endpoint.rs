@@ -402,7 +402,7 @@ impl BusEndpoint {
         };
         // Verify before any store call. A signer the roster did not publish
         // still does not reach import_signed_pack (that would quarantine).
-        let json = signed_pack::decode_pack_bytes(&gzip)?;
+        let json = signed_pack::decode_network_pack_bytes(&gzip)?;
         let verified = signed_pack::verify_pack_json(&json)?;
         if verified.digest_hex != digest {
             return Err("pack digest does not match the announcement".into());
