@@ -45,6 +45,7 @@ pub const CANONICAL_JSON_PROFILE: &str = "kimetsu-canon-json/1";
 
 /// Ed25519 message profile pinned by F1.
 pub const ED25519_PROFILE: &str = "ed25519-rfc8032-verify-strict";
+const MAX_DECODED_PACK_BYTES: usize = 32 * 1024 * 1024;
 
 const LEGAL_SCOPES: &[&str] = &["org", "repo", "run", "session", "skill", "user"];
 
@@ -363,14 +364,26 @@ pub fn verify_ed25519(public_hex: &str, message: &[u8], signature_hex: &str) -> 
 /// Gunzip when the gzip magic is present. Plain UTF-8 is accepted so a
 /// canonical JSON document verifies without a compressor in the digest.
 pub fn decode_pack_bytes(bytes: &[u8]) -> Result<String, String> {
+    decode_pack_bytes_with_limit(bytes, MAX_DECODED_PACK_BYTES)
+}
+
+fn decode_pack_bytes_with_limit(bytes: &[u8], limit: usize) -> Result<String, String> {
+    let too_large = || format!("decoded pack exceeds {limit} bytes");
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         use flate2::read::GzDecoder;
         use std::io::Read;
-        let mut out = String::new();
+        let mut out = Vec::new();
         GzDecoder::new(bytes)
-            .read_to_string(&mut out)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut out)
             .map_err(|e| format!("bad gzip: {e}"))?;
-        return Ok(out);
+        if out.len() > limit {
+            return Err(too_large());
+        }
+        return String::from_utf8(out).map_err(|e| format!("pack is not UTF-8: {e}"));
+    }
+    if bytes.len() > limit {
+        return Err(too_large());
     }
     String::from_utf8(bytes.to_vec()).map_err(|e| format!("pack is not UTF-8: {e}"))
 }
@@ -778,6 +791,19 @@ fn hex_val(byte: u8) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_decode_bounds_plain_and_gzip_before_parsing_json() {
+        let text = "é".repeat(32);
+        let gzip = encode_gzip(&text).unwrap();
+        for input in [text.as_bytes(), gzip.as_slice()] {
+            assert_eq!(decode_pack_bytes_with_limit(input, 64).unwrap(), text);
+            assert_eq!(
+                decode_pack_bytes_with_limit(input, 62).unwrap_err(),
+                "decoded pack exceeds 62 bytes"
+            );
+        }
+    }
     use crate::mount::{self, MountGrants};
     use crate::packs::{self, ImportSummary};
     use crate::project::{self, load_project_readonly};

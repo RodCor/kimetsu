@@ -40,7 +40,7 @@ openclaw = ["kimetsu-chat/openclaw"]
 # or `invite`. Release and npm builds pass this feature. It is not a
 # default feature: `cargo test --workspace` must not feature-unify
 # kimetsu-bus into kimetsu-remote.
-network = ["kimetsu-sdk/bus", "dep:kimetsu-bus", "dep:tokio", "dep:base64"]
+network = ["kimetsu-sdk/bus", "dep:kimetsu-bus", "dep:tokio", "dep:base64", "dep:rpassword"]
 
 [[bin]]
 name = "kimetsu"
@@ -58,6 +58,7 @@ kimetsu-core = { path = "../kimetsu-core", version = "2.11.0" }
 # output can be piped into CI / hooks.
 flate2 = "1"
 base64 = { workspace = true, optional = true }
+rpassword = { version = "7", optional = true }
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

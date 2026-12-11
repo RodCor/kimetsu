@@ -27,6 +27,10 @@ use kimetsu_brain::mount::MountGrants;
 use kimetsu_brain::packs::ImportSummary;
 use kimetsu_brain::signed_pack::{self, PackManifest, PackSigner, TrustStore};
 use kimetsu_core::memory::MountLevel;
+use tokio::sync::Semaphore;
+
+const MAX_PENDING_HANDSHAKES: usize = 32;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where this endpoint sends relayed ciphertext.
 ///
@@ -122,6 +126,7 @@ struct Inner {
 #[derive(Clone)]
 struct Handler {
     inner: Arc<Inner>,
+    pending_handshakes: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -204,6 +209,7 @@ impl BusEndpoint {
                 protocol::ALPN,
                 Handler {
                     inner: Arc::clone(&inner),
+                    pending_handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
                 },
             )
             .spawn();
@@ -732,9 +738,34 @@ enum ServeClass {
 impl Handler {
     async fn serve(&self, connection: &iroh::endpoint::Connection) -> Result<(), ServeClass> {
         let remote = connection.remote_id();
-        let (mut send, mut recv) = connection.accept_bi().await.map_err(|_| ServeClass::Done)?;
-        let (kind, body) = match protocol::read_frame(&mut recv).await {
-            Ok(frame) => frame,
+        let permit = self
+            .pending_handshakes
+            .try_acquire()
+            .map_err(|_| ServeClass::Protocol)?;
+        let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let (mut send, mut recv) =
+                connection.accept_bi().await.map_err(|_| ServeClass::Done)?;
+            self.handshake(&mut send, &mut recv, remote).await?;
+            Ok((send, recv))
+        })
+        .await
+        .map_err(|_| ServeClass::Protocol)??;
+        drop(permit);
+
+        self.serve_packs(&mut send, &mut recv).await?;
+        let _ = send.finish();
+        let _ = recv.read_to_end(1).await;
+        Ok(())
+    }
+
+    async fn handshake(
+        &self,
+        send: &mut (impl tokio::io::AsyncWrite + Unpin),
+        recv: &mut iroh::endpoint::RecvStream,
+        remote: EndpointId,
+    ) -> Result<(), ServeClass> {
+        let body = match protocol::read_expected_frame(recv, FrameKind::Hello).await {
+            Ok(body) => body,
             Err(FrameError::Io(_)) => return Err(ServeClass::Done),
             Err(FrameError::Invalid(_)) => return Err(ServeClass::Protocol),
         };
@@ -745,20 +776,6 @@ impl Handler {
             .map_err(|_| ServeClass::Done)?
             .roster
             .allows(remote);
-        let Some(kind) = protocol::parse_frame_kind(kind) else {
-            return Err(if member {
-                ServeClass::Protocol
-            } else {
-                ServeClass::NonMember
-            });
-        };
-        if kind != FrameKind::Hello {
-            return Err(if member {
-                ServeClass::Protocol
-            } else {
-                ServeClass::NonMember
-            });
-        }
         let hello = protocol::decode_hello(&body).map_err(|_| ServeClass::Protocol)?;
         let roster_id = self
             .inner
@@ -774,7 +791,7 @@ impl Handler {
             return Err(ServeClass::NonMember);
         }
         if (!member || hello.roster_id != roster_id)
-            && let Err(class) = self.exchange_roster(&mut send, &mut recv, remote).await
+            && let Err(class) = self.exchange_roster(send, recv, remote).await
         {
             if matches!(class, ServeClass::Notified) {
                 // The peer reads the removal roster, then drops its side.
@@ -793,10 +810,16 @@ impl Handler {
             return Err(ServeClass::NonMember);
         }
         let response = protocol::encode_hello(roster.id()).map_err(|_| ServeClass::Done)?;
-        protocol::write_frame(&mut send, protocol::FRAME_HELLO, &response)
+        protocol::write_frame(send, protocol::FRAME_HELLO, &response)
             .await
-            .map_err(|_| ServeClass::Done)?;
+            .map_err(|_| ServeClass::Done)
+    }
 
+    async fn serve_packs(
+        &self,
+        send: &mut (impl tokio::io::AsyncWrite + Unpin),
+        recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> Result<(), ServeClass> {
         let announcements = {
             let guard = self.inner.packs.lock().map_err(|_| ServeClass::Done)?;
             guard
@@ -806,21 +829,15 @@ impl Handler {
         };
         let encoded =
             protocol::encode_announcements(&announcements).map_err(|_| ServeClass::Done)?;
-        protocol::write_frame(&mut send, protocol::FRAME_ANNOUNCE, &encoded)
+        protocol::write_frame(send, protocol::FRAME_ANNOUNCE, &encoded)
             .await
             .map_err(|_| ServeClass::Done)?;
 
-        let (kind, body) = match protocol::read_frame(&mut recv).await {
-            Ok(frame) => frame,
+        let body = match protocol::read_expected_frame(recv, FrameKind::RequestPack).await {
+            Ok(body) => body,
             Err(FrameError::Io(_)) => return Ok(()),
             Err(FrameError::Invalid(_)) => return Err(ServeClass::Protocol),
         };
-        let Some(kind) = protocol::parse_frame_kind(kind) else {
-            return Err(ServeClass::Protocol);
-        };
-        if kind != FrameKind::RequestPack {
-            return Err(ServeClass::Protocol);
-        }
         let digest = protocol::decode_digest(&body).map_err(|_| ServeClass::Protocol)?;
         let gzip = {
             let guard = self.inner.packs.lock().map_err(|_| ServeClass::Done)?;
@@ -835,24 +852,22 @@ impl Handler {
             {
                 let reject = protocol::encode_reject("only kimetsu_pack 2 is accepted on the bus")
                     .map_err(|_| ServeClass::Done)?;
-                protocol::write_frame(&mut send, protocol::FRAME_REJECT, &reject)
+                protocol::write_frame(send, protocol::FRAME_REJECT, &reject)
                     .await
                     .map_err(|_| ServeClass::Done)?;
                 return Ok(());
             }
             let body = protocol::encode_pack_body(&digest, &gzip).map_err(|_| ServeClass::Done)?;
-            protocol::write_frame(&mut send, protocol::FRAME_PACK, &body)
+            protocol::write_frame(send, protocol::FRAME_PACK, &body)
                 .await
                 .map_err(|_| ServeClass::Done)?;
         } else {
             let reject =
                 protocol::encode_reject("digest is not announced").map_err(|_| ServeClass::Done)?;
-            protocol::write_frame(&mut send, protocol::FRAME_REJECT, &reject)
+            protocol::write_frame(send, protocol::FRAME_REJECT, &reject)
                 .await
                 .map_err(|_| ServeClass::Done)?;
         }
-        let _ = send.finish();
-        let _ = recv.read_to_end(1).await;
         Ok(())
     }
 
@@ -868,17 +883,11 @@ impl Handler {
         protocol::write_frame(send, protocol::FRAME_ROSTER_SYNC, b"")
             .await
             .map_err(|_| ServeClass::Done)?;
-        let (kind, body) = match protocol::read_frame(recv).await {
-            Ok(frame) => frame,
+        let body = match protocol::read_expected_frame(recv, FrameKind::Roster).await {
+            Ok(body) => body,
             Err(FrameError::Io(_)) => return Err(ServeClass::NonMember),
             Err(FrameError::Invalid(_)) => return Err(ServeClass::Protocol),
         };
-        let Some(kind) = protocol::parse_frame_kind(kind) else {
-            return Err(ServeClass::NonMember);
-        };
-        if kind != FrameKind::Roster {
-            return Err(ServeClass::NonMember);
-        }
         let json = std::str::from_utf8(&body).map_err(|_| ServeClass::NonMember)?;
         let decision = {
             let mut state = self.inner.roster.lock().map_err(|_| ServeClass::Done)?;

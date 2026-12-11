@@ -6,6 +6,7 @@
 //! the command was passed `--map-ports`.
 
 use std::fs;
+use std::io::{self, BufRead, IsTerminal, Read};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,9 +145,7 @@ fn mcp_request(workspace: &Path, arguments: &Value) -> Result<Value, String> {
     }
     let dir = state_dir(None)?;
     if !state_path(&dir).exists() {
-        return Err(
-            "not on a network. Run `kimetsu network join <code>`. Nothing was contacted.".into(),
-        );
+        return Err("not on a network. Run `kimetsu network join`. Nothing was contacted.".into());
     }
     let info = block_on(request(
         &dir,
@@ -184,7 +183,25 @@ fn cmd_invite(args: NetworkInviteArgs) -> Result<(), String> {
 
 fn cmd_join(args: NetworkJoinArgs) -> Result<(), String> {
     let dir = state_dir(args.state_dir.as_deref())?;
-    let group = join(&dir, &args.code)?;
+    let code = match args.code {
+        Some(code) => code,
+        None if io::stdin().is_terminal() => rpassword::prompt_password("Network join code: ")
+            .map_err(|err| format!("could not read the network join code: {err}"))?,
+        None => {
+            const MAX_JOIN_CODE_BYTES: u64 = 256 * 1024;
+            let mut code = String::new();
+            io::stdin()
+                .lock()
+                .take(MAX_JOIN_CODE_BYTES + 1)
+                .read_line(&mut code)
+                .map_err(|err| format!("could not read the network join code: {err}"))?;
+            if code.len() as u64 > MAX_JOIN_CODE_BYTES {
+                return Err("network join code is too long".into());
+            }
+            code
+        }
+    };
+    let group = join(&dir, code.trim())?;
     if args.json {
         println!(
             "{}",
@@ -214,7 +231,7 @@ fn cmd_status(args: NetworkStatusArgs) -> Result<(), String> {
     } else {
         println!("Peer network: not joined. Nothing is listening.");
         println!(
-            "Create a code with `kimetsu network invite`, or join one with `kimetsu network join <code>`."
+            "Create a code with `kimetsu network invite`, or join one with `kimetsu network join`."
         );
     }
     Ok(())
@@ -835,9 +852,8 @@ fn state_path(dir: &Path) -> PathBuf {
 }
 
 fn load_state(dir: &Path) -> Result<StateFile, String> {
-    let raw = fs::read_to_string(state_path(dir)).map_err(|err| {
-        format!("not on a network ({err}). Run `kimetsu network join <code>` first.")
-    })?;
+    let raw = fs::read_to_string(state_path(dir))
+        .map_err(|err| format!("not on a network ({err}). Run `kimetsu network join` first."))?;
     let state: StateFile =
         serde_json::from_str(&raw).map_err(|err| format!("network state: {err}"))?;
     if state.kimetsu_network != 1 {
