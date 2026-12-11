@@ -3319,6 +3319,7 @@ dependencies = [
  "kimetsu-chat",
  "kimetsu-core",
  "kimetsu-sdk",
+ "libc",
  "reqwest 0.12.28",
  "rpassword",
  "rusqlite",

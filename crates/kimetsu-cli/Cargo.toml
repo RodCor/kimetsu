@@ -40,7 +40,7 @@ openclaw = ["kimetsu-chat/openclaw"]
 # or `invite`. Release and npm builds pass this feature. It is not a
 # default feature: `cargo test --workspace` must not feature-unify
 # kimetsu-bus into kimetsu-remote.
-network = ["kimetsu-sdk/bus", "dep:kimetsu-bus", "dep:tokio", "dep:base64", "dep:rpassword"]
+network = ["kimetsu-sdk/bus", "dep:kimetsu-bus", "dep:tokio", "dep:base64", "dep:rpassword", "dep:libc"]
 
 [[bin]]
 name = "kimetsu"
@@ -72,6 +72,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio = { workspace = true, optional = true }
 ulid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 # Daemon spawn hygiene: clear HANDLE_FLAG_INHERIT on our std handles before
 # spawning the long-lived embed daemon, so it can't hold the hook's stdout

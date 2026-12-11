@@ -241,6 +241,10 @@ fn hidden_join_input_unavailable(err: &io::Error) -> bool {
     ) {
         return true;
     }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ENXIO) {
+        return true;
+    }
     #[cfg(windows)]
     if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32) {
         return true;
@@ -1031,6 +1035,17 @@ mod tests {
     fn join_falls_back_to_stdin_when_hidden_input_fails() {
         let prompt_error = io::Error::new(io::ErrorKind::Unsupported, "no console");
         let stdin = &b"invite-code\nignored\n"[..];
+        assert_eq!(
+            read_join_code(Some(Err(prompt_error)), stdin).unwrap(),
+            "invite-code\n"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn join_falls_back_to_stdin_without_a_controlling_terminal() {
+        let prompt_error = io::Error::from_raw_os_error(libc::ENXIO);
+        let stdin = &b"invite-code\n"[..];
         assert_eq!(
             read_join_code(Some(Err(prompt_error)), stdin).unwrap(),
             "invite-code\n"
