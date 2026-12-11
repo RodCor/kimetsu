@@ -316,7 +316,7 @@ impl BusEndpoint {
     /// Publish a verified v2 pack. v1 and unsigned bytes are refused, so
     /// this process does not put them on the wire.
     pub fn publish_pack(&self, gzip: &[u8], signer: &PackSigner) -> Result<Announcement, String> {
-        let json = signed_pack::decode_pack_bytes(gzip)?;
+        let json = signed_pack::decode_network_pack_bytes(gzip)?;
         let verified = signed_pack::verify_pack_json(&json)?;
         if verified.signer_hex != signer.public_key_hex() {
             return Err("pack signer does not match the publishing key".into());

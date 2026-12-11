@@ -296,6 +296,35 @@ async fn relay_path_still_verifies_before_import() {
 }
 
 #[tokio::test]
+async fn publish_refuses_pack_above_decoded_network_limit() {
+    let built = members(&[MountLevel::Repo], true);
+    let server = bind_one(
+        built.server_key,
+        built.roster,
+        BusRelay::Disabled,
+        false,
+        "publish-limit",
+    )
+    .await;
+    let json = built
+        .signer
+        .seal_json(
+            &manifest(),
+            &["repo".into()],
+            &[memory("repo", "publish fixture")],
+        )
+        .unwrap();
+    let mut padded = " ".repeat(32 * 1024 * 1024);
+    padded.push_str(&json);
+    let gzip = signed_pack::encode_gzip(&padded).unwrap();
+    assert!(gzip.len() <= protocol::MAX_PACK_BYTES);
+    let err = server.publish_pack(&gzip, &built.signer).unwrap_err();
+    assert!(err.starts_with("decoded pack exceeds "), "{err}");
+    assert!(server.presence().list().unwrap().is_empty());
+    server.close().await;
+}
+
+#[tokio::test]
 async fn sdk_request_pack_reaches_the_bus() {
     let built = members(&[MountLevel::Repo], false);
     let server = bind_one(

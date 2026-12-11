@@ -367,7 +367,7 @@ pub fn decode_pack_bytes(bytes: &[u8]) -> Result<String, String> {
     decode_pack_bytes_with_limit(bytes, None)
 }
 
-/// Decode a pack received from a peer, enforcing a limit before JSON parsing.
+/// Decode a pack for the peer protocol, enforcing a limit before JSON parsing.
 pub fn decode_network_pack_bytes(bytes: &[u8]) -> Result<String, String> {
     decode_pack_bytes_with_limit(bytes, Some(MAX_DECODED_NETWORK_PACK_BYTES))
 }
