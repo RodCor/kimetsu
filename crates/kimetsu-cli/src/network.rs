@@ -213,9 +213,13 @@ fn read_join_code(
     if let Some(result) = prompted {
         match result {
             Ok(code) => return Ok(code),
-            Err(_) => eprintln!(
+            Err(err) if hidden_join_input_unavailable(&err) => eprintln!(
                 "Hidden input unavailable. Enter the network join code (input may be visible):"
             ),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err("network join code input canceled".into());
+            }
+            Err(err) => return Err(format!("could not read the network join code: {err}")),
         }
     }
     const MAX_JOIN_CODE_BYTES: u64 = 256 * 1024;
@@ -228,6 +232,20 @@ fn read_join_code(
         return Err("network join code is too long".into());
     }
     Ok(code)
+}
+
+fn hidden_join_input_unavailable(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32) {
+        return true;
+    }
+    false
 }
 
 fn cmd_status(args: NetworkStatusArgs) -> Result<(), String> {
@@ -1017,6 +1035,28 @@ mod tests {
             read_join_code(Some(Err(prompt_error)), stdin).unwrap(),
             "invite-code\n"
         );
+    }
+
+    #[test]
+    fn join_does_not_read_stdin_after_hidden_input_cancellation_or_io_failure() {
+        for (kind, expected) in [
+            (
+                io::ErrorKind::UnexpectedEof,
+                "network join code input canceled",
+            ),
+            (
+                io::ErrorKind::PermissionDenied,
+                "could not read the network join code: prompt failure",
+            ),
+        ] {
+            let mut stdin = &b"invite-code\n"[..];
+            let prompt_error = io::Error::new(kind, "prompt failure");
+            assert_eq!(
+                read_join_code(Some(Err(prompt_error)), &mut stdin).unwrap_err(),
+                expected
+            );
+            assert_eq!(stdin, b"invite-code\n");
+        }
     }
 
     fn temp_dir(label: &str) -> PathBuf {
