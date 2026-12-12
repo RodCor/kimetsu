@@ -11,6 +11,10 @@ breaking changes require a major bump.
 
 - SDK `ContextBundle` and the `kimetsu_brain_context` tool schema include optional `diagnostics` (`min_semantic_score`, `rerank_min_score`, `min_lexical_coverage`, `fusion`).
 
+### Fixed
+
+- Lean (FTS-only) recall no longer returns nothing for paragraph-long queries such as a full task prompt. The lexical relevance floor now measures coverage against the query's 8 highest-IDF tokens instead of all of them, so a memory that covers the prompt's topic clears it while memories sharing one incidental word stay out.
+
 ### Changed
 
 - MSRV is now Rust 1.94.1 for all crates, including `cargo install kimetsu-cli`. The pin-utils-free aws-smithy stack requires it, and it is on the default graph through `kimetsu-agent`'s `aws-sigv4`.

@@ -2612,23 +2612,37 @@ fn token_idf(
     Ok(idf)
 }
 
+/// The lexical floor's denominator counts at most this many of the query's
+/// highest-IDF tokens. A one-line memory can't cover a paragraph-long task
+/// prompt, so an uncapped denominator silenced every memory on long queries.
+const LEXICAL_COVERAGE_MAX_TOKENS: usize = 8;
+
 /// v1.0.0: the IDF-weighted fraction of the query's discriminating power that
 /// `summary` lexically covers, in `[0,1]`. Tokens present in the haystack
-/// contribute their IDF weight to the numerator; all tokens contribute to the
-/// denominator. A summary that matches only the query's low-IDF (common)
-/// words scores near 0; one that matches the rare, topical words scores near
-/// 1. Returns 0 when the total weight is ~0 (all tokens ubiquitous).
+/// contribute their IDF weight to the numerator; the denominator is the
+/// weight of the query's `LEXICAL_COVERAGE_MAX_TOKENS` highest-IDF tokens. A
+/// summary that matches only the query's low-IDF (common) words scores near
+/// 0; one that matches the rare, topical words scores near 1. Returns 0 when
+/// the total weight is ~0 (all tokens ubiquitous).
 fn weighted_coverage(content: &[String], idf: &HashMap<String, f32>, summary: &str) -> f32 {
     let haystack = summary.to_ascii_lowercase();
-    let mut total = 0.0f32;
+    let mut weights: Vec<f32> = content
+        .iter()
+        .map(|t| idf.get(t).copied().unwrap_or(0.0))
+        .collect();
     let mut hit = 0.0f32;
-    for token in content {
-        let weight = idf.get(token).copied().unwrap_or(0.0);
-        total += weight;
-        if weight > 0.0 && haystack.contains(token.as_str()) {
+    for (token, weight) in content.iter().zip(&weights) {
+        if *weight > 0.0 && haystack.contains(token.as_str()) {
             hit += weight;
         }
     }
+    // Short queries keep the original summation order so their coverage is
+    // bit-identical to the uncapped formula at the floor boundary.
+    if weights.len() > LEXICAL_COVERAGE_MAX_TOKENS {
+        weights.sort_by(|a, b| b.total_cmp(a));
+        weights.truncate(LEXICAL_COVERAGE_MAX_TOKENS);
+    }
+    let total: f32 = weights.iter().sum();
     if total <= f32::EPSILON {
         0.0
     } else {
@@ -4825,6 +4839,86 @@ mod tests {
             !after.contains(&"memory:m2".to_string()) && !after.contains(&"memory:m3".to_string()),
             "the lexical floor must drop memories whose only match is the corpus-ubiquitous \
              project name; surviving: {after:?}"
+        );
+    }
+
+    /// A paragraph-long task prompt names many corpus words, so no one-line
+    /// memory can cover half of the whole query's IDF weight. The floor must
+    /// still let the memory that covers the prompt's topic through, while
+    /// memories sharing only an incidental word stay out.
+    #[test]
+    fn lexical_floor_keeps_ontopic_memory_for_long_query() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory");
+        crate::schema::initialize(&conn).expect("init schema");
+
+        let insert = |id: &str, text: &str| {
+            let norm = kimetsu_core::memory::normalize_memory_text(text);
+            conn.execute(
+                "INSERT INTO memories (
+                     memory_id, scope, kind, text, normalized_text, confidence,
+                     source_event_id, provenance_snapshot_json, created_at,
+                     use_count, usefulness_score, embedding, embedding_model
+                 )
+                 VALUES (?1, 'global_user', 'fact', ?2, ?3, 0.9, NULL, '{}',
+                         '2026-06-01T00:00:00Z', 0, 0.0, NULL, NULL)",
+                rusqlite::params![id, text, norm],
+            )
+            .expect("insert memory");
+            conn.execute(
+                "INSERT INTO memories_fts (memory_id, text, kind, scope)
+                 VALUES (?1, ?2, 'fact', 'global_user')",
+                rusqlite::params![id, text],
+            )
+            .expect("insert fts");
+        };
+
+        insert(
+            "m_release",
+            "Bump the package version for every release and add a changelog entry with a runnable example",
+        );
+        insert("m_docker", "Docker builds cache layers on the CI runner");
+        insert(
+            "m_sql",
+            "Prefer parameterized SQL queries over string concatenation",
+        );
+        insert("m_k8s", "Kubernetes pods restart when liveness probes fail");
+        insert("m_sop", "Read the SOP tab before acting on ops guidelines");
+        insert(
+            "m_packet",
+            "Packet captures need bidirectional flow counting",
+        );
+        insert("m_sheet", "Spreadsheet formulas must stay unchanged");
+        insert("m_tf", "Terraform state lives in the remote backend");
+
+        let query = "We ship a release of the package now: bump the version, write the changelog \
+                     and a runnable example. Our docker runner, sql layer, kubernetes cluster, sop \
+                     docs, packet tooling, spreadsheet exports and terraform modules stay as they are."
+            .to_string();
+        let bundle = retrieve_context_with_embedder(
+            &conn,
+            "/fake-repo",
+            &kimetsu_core::config::BrokerWeights::default(),
+            ContextRequest {
+                stage: "localization".to_string(),
+                query,
+                budget_tokens: 2000,
+                max_capsules: 8,
+                min_lexical_coverage: 0.5,
+                ..Default::default()
+            },
+            &[],
+            &embeddings::NoopEmbedder,
+        )
+        .expect("retrieve with floor");
+        let handles: Vec<_> = bundle
+            .capsules
+            .iter()
+            .map(|c| c.expansion_handle.as_str())
+            .collect();
+        assert_eq!(
+            handles,
+            vec!["memory:m_release"],
+            "only the on-topic memory should clear the floor"
         );
     }
 
