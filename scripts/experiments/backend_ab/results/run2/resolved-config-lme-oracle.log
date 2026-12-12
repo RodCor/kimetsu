@@ -1,0 +1,11 @@
+$ kimetsu init -> 0 peak_kib=992
+✓ Initialized Kimetsu in /tmp/kimetsu-backend-ab-cfg-w4bd3m2t
+    brain:  .kimetsu/brain.db  (0 memories)
+    config: .kimetsu/project.toml
+    model:  anthropic/claude-opus-4-7
+    note: ANTHROPIC_API_KEY isn't set — needed only for model-backed commands (`kimetsu run`, `kimetsu chat`), not for the brain.
+
+Next — wire a host agent so it uses the brain:
+    kimetsu plugin install claude-code      (also: codex, pi, openclaw)
+    kimetsu setup                           (init + install + health check, in one step)
+

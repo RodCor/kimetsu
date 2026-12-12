@@ -1,0 +1,18 @@
+== rep 1
+TIMING mcp_start 0.01s log=graph_lite_fill_to_cap.log
+TIMING brain_context 1.04s capsules=8
+TIMING mcp_start 0.01s log=flat_fill_to_cap.log
+TIMING brain_context 0.87s capsules=8
+{"dataset": "repro", "questions": 1, "rows": 3, "rows_scored": 3, "scorer": "scripts/retrieval_eval.py (retrieval-only, not an official judge)", "exit": 0, "wall_s": 10.1, "peak_child_rss_mib_rusage": 239.3, "peak_self_rss_mib": 23.4, "profile": "backend-ab", 
+== rep 2
+TIMING mcp_start 0.01s log=graph_lite_fill_to_cap.log
+TIMING brain_context 1.04s capsules=8
+TIMING mcp_start 0.01s log=flat_fill_to_cap.log
+TIMING brain_context 0.87s capsules=8
+{"dataset": "repro", "questions": 1, "rows": 3, "rows_scored": 3, "scorer": "scripts/retrieval_eval.py (retrieval-only, not an official judge)", "exit": 0, "wall_s": 9.6, "peak_child_rss_mib_rusage": 239.3, "peak_self_rss_mib": 23.3, "profile": "backend-ab", 
+== rep 3
+TIMING mcp_start 0.01s log=graph_lite_fill_to_cap.log
+TIMING brain_context 1.32s capsules=8
+TIMING mcp_start 0.01s log=flat_fill_to_cap.log
+TIMING brain_context 1.03s capsules=8
+{"dataset": "repro", "questions": 1, "rows": 3, "rows_scored": 3, "scorer": "scripts/retrieval_eval.py (retrieval-only, not an official judge)", "exit": 0, "wall_s": 11.0, "peak_child_rss_mib_rusage": 239.3, "peak_self_rss_mib": 23.7, "profile": "backend-ab", 
