@@ -2636,8 +2636,13 @@ fn weighted_coverage(content: &[String], idf: &HashMap<String, f32>, summary: &s
             hit += weight;
         }
     }
-    weights.sort_by(|a, b| b.total_cmp(a));
-    let total: f32 = weights.iter().take(LEXICAL_COVERAGE_MAX_TOKENS).sum();
+    // Short queries keep the original summation order so their coverage is
+    // bit-identical to the uncapped formula at the floor boundary.
+    if weights.len() > LEXICAL_COVERAGE_MAX_TOKENS {
+        weights.sort_by(|a, b| b.total_cmp(a));
+        weights.truncate(LEXICAL_COVERAGE_MAX_TOKENS);
+    }
+    let total: f32 = weights.iter().sum();
     if total <= f32::EPSILON {
         0.0
     } else {
