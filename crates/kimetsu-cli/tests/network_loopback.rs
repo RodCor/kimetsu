@@ -6,13 +6,15 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kimetsu_brain::project;
 use kimetsu_core::memory::{MemoryKind, MountLevel, mount_stored_scopes};
+use serde_json::{Value, json};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_kimetsu")
@@ -378,4 +380,404 @@ fn two_nodes_invite_join_share_request_then_leave() {
     let _ = fs::remove_dir_all(&bob_ws);
     let _ = fs::remove_dir_all(&alice_state);
     let _ = fs::remove_dir_all(&bob_state);
+}
+
+struct TestNode {
+    state: PathBuf,
+    workspace: PathBuf,
+}
+
+impl TestNode {
+    fn new(root: &Path, name: &str) -> Self {
+        let workspace = root.join(name);
+        fs::create_dir(&workspace).unwrap();
+        init_brain(&workspace);
+        Self {
+            state: root.join(format!("{name}-state")),
+            workspace,
+        }
+    }
+
+    fn status(&self) -> Value {
+        json_output(run(&[
+            "network",
+            "status",
+            "--json",
+            "--state-dir",
+            self.state.to_str().unwrap(),
+        ]))
+    }
+
+    fn share(&self) -> RunningShare {
+        let ready = self.state.join("ready.json");
+        let child = Command::new(bin())
+            .args([
+                "network",
+                "share",
+                "--workspace",
+                self.workspace.to_str().unwrap(),
+                "--state-dir",
+                self.state.to_str().unwrap(),
+                "--bind",
+                "127.0.0.1:0",
+                "--no-mdns",
+                "--ready-file",
+                ready.to_str().unwrap(),
+            ])
+            .env("KIMETSU_USER_BRAIN", "0")
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("share");
+        let mut share = RunningShare {
+            child,
+            peer: String::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(
+                share.child.try_wait().unwrap().is_none(),
+                "share exited before {ready:?}"
+            );
+            assert!(Instant::now() < deadline, "share did not create {ready:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let info: Value = serde_json::from_slice(&fs::read(ready).unwrap()).unwrap();
+        share.peer = info["peer"].as_str().unwrap().to_string();
+        share
+    }
+
+    fn request(&self, workspace: &Path, peers: &[&str], all_peers: bool) -> Output {
+        let mut args = vec![
+            "network",
+            "request",
+            "--json",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--state-dir",
+            self.state.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--no-mdns",
+        ];
+        if all_peers {
+            args.push("--all-peers");
+        }
+        for peer in peers {
+            args.extend(["--peer", peer]);
+        }
+        run(&args)
+    }
+
+    fn mcp_request(&self, workspace: &Path, arguments: Value) -> Value {
+        let mut child = Command::new(bin())
+            .args(["mcp", "serve", "--workspace", workspace.to_str().unwrap()])
+            .env("KIMETSU_USER_BRAIN", "0")
+            .env("KIMETSU_NETWORK_DIR", &self.state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("mcp serve");
+        let mut stdin = child.stdin.take().unwrap();
+        for message in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":"kimetsu_network_request","arguments":arguments
+            }}),
+        ] {
+            writeln!(stdin, "{message}").unwrap();
+        }
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = stdout_text(&output);
+        stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|message| message["id"] == 2)
+            .unwrap_or_else(|| panic!("missing MCP reply: {stdout}"))
+    }
+}
+
+struct RunningShare {
+    child: Child,
+    peer: String,
+}
+
+impl RunningShare {
+    fn endpoint_id(&self) -> &str {
+        self.peer.split_once('@').unwrap().0
+    }
+}
+
+impl Drop for RunningShare {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct TestNetwork {
+    root: PathBuf,
+    alice: TestNode,
+}
+
+impl TestNetwork {
+    fn new() -> Self {
+        let root = scratch("multi-peer");
+        let alice = TestNode::new(&root, "alice");
+        Self { root, alice }
+    }
+
+    fn join(&self, name: &str) -> TestNode {
+        let member = TestNode::new(&self.root, name);
+        let invitation = json_output(run(&[
+            "network",
+            "invite",
+            "--name",
+            "loopback",
+            "--json",
+            "--state-dir",
+            self.alice.state.to_str().unwrap(),
+        ]));
+        json_output(run(&[
+            "network",
+            "join",
+            invitation["code"].as_str().unwrap(),
+            "--json",
+            "--state-dir",
+            member.state.to_str().unwrap(),
+        ]));
+        member
+    }
+
+    fn workspace(&self, name: &str) -> PathBuf {
+        TestNode::new(&self.root, name).workspace
+    }
+}
+
+impl Drop for TestNetwork {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn json_output(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn multi_peer_request_reunites_disjoint_memories_for_cli_and_mcp() {
+    let network = TestNetwork::new();
+    let bob = network.join("bob");
+    let carol = network.join("carol");
+    let fact_a = "Lanternwick navigation uses a silver compass";
+    let fact_b = "Orchardgate audit entries use indigo ink";
+    record(&network.alice.workspace, fact_a);
+    record(&bob.workspace, fact_b);
+    let alice = network.alice.share();
+    let bob = bob.share();
+    let peers = [alice.peer.as_str(), bob.peer.as_str()];
+    let body = json_output(carol.request(&carol.workspace, &peers, true));
+    assert_eq!(body["peers_contacted"], 2, "{body}");
+    assert_eq!(body["peers_succeeded"], 2, "{body}");
+    assert_eq!(body["peers_failed"], 0, "{body}");
+    assert_eq!(body["peers_empty"], 0, "{body}");
+    assert!(body["imported"].as_u64().unwrap() >= 2, "{body}");
+    assert_eq!(
+        body["peers"][0]["endpoint_id"],
+        alice.endpoint_id(),
+        "{body}"
+    );
+    assert_eq!(body["peers"][1]["endpoint_id"], bob.endpoint_id(), "{body}");
+    assert_eq!(body["peers"][0]["status"], "ok", "{body}");
+    assert_eq!(body["peers"][1]["status"], "ok", "{body}");
+
+    let implicit = network.workspace("carol-repeat-peer");
+    let body = json_output(carol.request(&implicit, &peers, false));
+    assert_eq!(body["peers_succeeded"], 2, "{body}");
+
+    let workspace = network.workspace("carol-mcp");
+    let reply = carol.mcp_request(
+        &workspace,
+        json!({
+            "peers": [peers[0], peers[1], peers[0]],
+            "all_peers": true
+        }),
+    );
+    let body: Value = serde_json::from_str(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{reply}")),
+    )
+    .unwrap();
+    assert_eq!(body["peers_contacted"], 2, "{body}");
+    assert_eq!(body["peers_succeeded"], 2, "{body}");
+    assert_eq!(
+        body["peers"][0]["endpoint_id"],
+        alice.endpoint_id(),
+        "{body}"
+    );
+    assert_eq!(body["peers"][1]["endpoint_id"], bob.endpoint_id(), "{body}");
+
+    for root in [&carol.workspace, &implicit, &workspace] {
+        assert_eq!(active_on(root, fact_a, MountLevel::Repo), 1);
+        assert_eq!(active_on(root, fact_b, MountLevel::Repo), 1);
+    }
+    let refused = carol.mcp_request(&workspace, json!({"peers":[],"all_peers":true}));
+    assert_eq!(
+        refused["error"]["message"],
+        "pass peer (endpoint-id@host:port) or discover:true. Nothing was contacted."
+    );
+}
+
+#[test]
+fn multi_peer_request_reports_an_empty_publisher_and_an_unreachable_peer() {
+    let network = TestNetwork::new();
+    let bob = network.join("bob");
+    let offline = network.join("offline");
+    let carol = network.join("carol");
+    let fact = "Millstone quay pilots avoid the eastern channel";
+    record(&network.alice.workspace, fact);
+    let alice = network.alice.share();
+    let bob = bob.share();
+    let unreachable_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let offline_status = offline.status();
+    let offline_id = offline_status["endpoint_id"].as_str().unwrap();
+    let unreachable = format!("{offline_id}@{}", unreachable_socket.local_addr().unwrap());
+    let body = json_output(carol.request(
+        &carol.workspace,
+        &[&unreachable, &bob.peer, &alice.peer],
+        true,
+    ));
+    assert_eq!(body["peers_contacted"], 3, "{body}");
+    assert_eq!(body["peers_succeeded"], 1, "{body}");
+    assert_eq!(body["peers_failed"], 1, "{body}");
+    assert_eq!(body["peers_empty"], 1, "{body}");
+    assert_eq!(body["peers"][0]["endpoint_id"], offline_id, "{body}");
+    assert_eq!(body["peers"][0]["status"], "error", "{body}");
+    assert!(body["peers"][0]["error"].is_string(), "{body}");
+    assert_eq!(body["peers"][1]["endpoint_id"], bob.endpoint_id(), "{body}");
+    assert_eq!(body["peers"][1]["status"], "empty", "{body}");
+    assert_eq!(body["peers"][1]["imported"], 0, "{body}");
+    assert_eq!(
+        body["peers"][2]["endpoint_id"],
+        alice.endpoint_id(),
+        "{body}"
+    );
+    assert_eq!(body["peers"][2]["status"], "ok", "{body}");
+    assert_eq!(body["imported"], 1, "{body}");
+    assert_eq!(active_on(&carol.workspace, fact, MountLevel::Repo), 1);
+
+    let empty_only = carol.request(&carol.workspace, &[&bob.peer], true);
+    assert!(!empty_only.status.success());
+    let error = String::from_utf8_lossy(&empty_only.stderr);
+    assert!(
+        error.contains(bob.endpoint_id()) && error.contains("not sharing any repo memories"),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "manual loopback benchmark; run with --ignored --nocapture"]
+fn benchmark_multi_peer_pull() {
+    let network = TestNetwork::new();
+    let bob = network.join("bob");
+    let carol = network.join("carol");
+    let receiver = network.join("receiver");
+    let facts = [
+        [
+            ("amber", "Amber lanterns mark the inlet"),
+            ("cedar", "Cedar planks line the dock"),
+            ("cobalt", "Cobalt paint protects the bollards"),
+        ],
+        [
+            ("foxglove", "Foxglove grows beside the gateway"),
+            ("granite", "Granite blocks buttress the arch"),
+            ("indigo", "Indigo ink identifies the ledger"),
+        ],
+        [
+            ("juniper", "Juniper shades the north path"),
+            ("lime", "Lime mortar seals the tower"),
+            ("maple", "Maple drawers hold the deposit slips"),
+        ],
+    ];
+    for (publisher, entries) in [&network.alice, &bob, &carol].into_iter().zip(&facts) {
+        for (_, fact) in entries {
+            record(&publisher.workspace, fact);
+        }
+    }
+    let alice = network.alice.share();
+    let bob = bob.share();
+    let carol = carol.share();
+    let peers = [alice.peer.as_str(), bob.peer.as_str(), carol.peer.as_str()];
+    let grants = kimetsu_sdk::MountGrants::repo_read_only();
+    let scenarios = ["single_peer", "sequential_explicit", "multi_peer"];
+    let total = facts.iter().flatten().count();
+    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+    for trial in 0..5 {
+        for offset in 0..scenarios.len() {
+            let scenario = (trial + offset) % scenarios.len();
+            let workspace = network.workspace(&format!("bench-{trial}-{scenario}"));
+            let start = Instant::now();
+            let outputs = match scenario {
+                0 => vec![receiver.request(&workspace, &peers[..1], false)],
+                1 => peers
+                    .iter()
+                    .map(|peer| receiver.request(&workspace, &[*peer], false))
+                    .collect(),
+                _ => vec![receiver.request(&workspace, &peers, true)],
+            };
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            for output in outputs {
+                json_output(output);
+            }
+            let recalled = facts
+                .iter()
+                .flatten()
+                .filter(|(query, fact)| {
+                    kimetsu_sdk::context(&workspace, &grants, query, 800)
+                        .unwrap()
+                        .capsules
+                        .iter()
+                        .any(|capsule| capsule.summary.contains(fact))
+                })
+                .count();
+            assert_eq!(recalled, if scenario == 0 { 3 } else { total });
+            samples[scenario].push(elapsed_ms);
+        }
+    }
+    let results: Vec<_> = scenarios
+        .into_iter()
+        .zip(samples)
+        .enumerate()
+        .map(|(index, (scenario, times))| {
+            let mut sorted = times.clone();
+            sorted.sort_by(f64::total_cmp);
+            let recalled = if index == 0 { 3 } else { total };
+            json!({
+                "strategy": scenario, "recalled": recalled, "total": total,
+                "coverage_percent": recalled as f64 * 100.0 / total as f64,
+                "median_wall_ms": sorted[sorted.len()/2], "samples_wall_ms": times,
+            })
+        })
+        .collect();
+    println!(
+        "{}",
+        json!({
+            "topology": "single-machine QUIC loopback",
+            "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "timing": "CLI process startup through request completion; excludes fixture setup and recall probes",
+            "strategies": results,
+        })
+    );
 }

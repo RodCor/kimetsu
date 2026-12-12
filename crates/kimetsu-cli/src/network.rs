@@ -5,16 +5,20 @@
 //! `request` use it. The relay stays disabled. Port mapping stays off unless
 //! the command was passed `--map-ports`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
+use kimetsu_brain::packs::ImportSummary;
 use kimetsu_brain::signed_pack::{PackManifest, PackSigner, TrustStore};
 use kimetsu_bus::{
-    BusEndpoint, BusRelay, EndpointConfig, PackRequest, RosterAdmin, RosterEndpoint, SignedRoster,
+    Announcement, BusEndpoint, BusRelay, EndpointAddr, EndpointConfig, PackRequest, RosterAdmin,
+    RosterEndpoint, SignedRoster,
 };
 use kimetsu_core::memory::MountLevel;
 use kimetsu_sdk::MountGrants;
@@ -28,6 +32,7 @@ use crate::{
 /// How many times this process has bound a bus socket. Membership commands
 /// leave it unchanged.
 static ENDPOINT_BINDS: AtomicU64 = AtomicU64::new(0);
+const PEER_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct Issued {
     code: String,
@@ -51,10 +56,86 @@ struct ShareInfo {
 
 struct RequestInfo {
     digest: String,
+    counts: ImportCounts,
+    peers: Vec<PeerResult>,
+}
+
+impl RequestInfo {
+    fn count_peers(&self, status: PeerStatus) -> usize {
+        self.peers
+            .iter()
+            .filter(|peer| peer.status == status)
+            .count()
+    }
+}
+
+#[derive(Default, serde::Serialize)]
+struct ImportCounts {
     imported: usize,
     deduped: usize,
     quarantined: usize,
     superseded: usize,
+}
+
+impl ImportCounts {
+    fn add(&mut self, counts: &Self) {
+        self.imported += counts.imported;
+        self.deduped += counts.deduped;
+        self.quarantined += counts.quarantined;
+        self.superseded += counts.superseded;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.imported == 0 && self.deduped == 0 && self.quarantined == 0 && self.superseded == 0
+    }
+}
+
+impl From<ImportSummary> for ImportCounts {
+    fn from(summary: ImportSummary) -> Self {
+        Self {
+            imported: summary.imported,
+            deduped: summary.deduped,
+            quarantined: summary.quarantined,
+            superseded: summary.superseded,
+        }
+    }
+}
+
+#[derive(PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PeerStatus {
+    Ok,
+    Empty,
+    Error,
+}
+
+#[derive(serde::Serialize)]
+struct PeerResult {
+    endpoint_id: String,
+    status: PeerStatus,
+    #[serde(flatten)]
+    counts: ImportCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl PeerResult {
+    fn new(target: &EndpointAddr) -> Self {
+        Self {
+            endpoint_id: target.id.to_string(),
+            status: PeerStatus::Empty,
+            counts: ImportCounts::default(),
+            digest: None,
+            error: None,
+        }
+    }
+
+    fn fail(&mut self, error: String) {
+        self.status = PeerStatus::Error;
+        self.error = Some(error);
+    }
 }
 
 struct SessionOpts {
@@ -109,6 +190,8 @@ pub(crate) fn mcp_tools() -> Vec<kimetsu_chat::mcp_server::McpToolExtension> {
                     "type": "object",
                     "properties": {
                         "peer": { "type": "string", "description": "endpoint-id@host:port from kimetsu network share" },
+                        "peers": { "type": "array", "items": { "type": "string" }, "description": "List of endpoint-id@host:port values from kimetsu network share" },
+                        "all_peers": { "type": "boolean", "description": "Pull from all eligible peers and report each result. Default false." },
                         "discover": { "type": "boolean", "description": "Look for roster peers on the local network. Default false." },
                         "map_ports": { "type": "boolean", "description": "Ask the router to open a UDP port. Default false." }
                     }
@@ -125,10 +208,29 @@ fn mcp_status(_workspace: &Path, _arguments: &Value) -> Result<Value, String> {
 }
 
 fn mcp_request(workspace: &Path, arguments: &Value) -> Result<Value, String> {
-    let peer = arguments
+    let mut peers: Vec<_> = arguments
         .get("peer")
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    if let Some(value) = arguments.get("peers") {
+        let values = value
+            .as_array()
+            .ok_or("peers must be an array of strings")?;
+        for value in values {
+            peers.push(
+                value
+                    .as_str()
+                    .ok_or("peers must be an array of strings")?
+                    .to_string(),
+            );
+        }
+    }
+    let all_peers = arguments
+        .get("all_peers")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let discover = arguments
         .get("discover")
         .and_then(Value::as_bool)
@@ -137,7 +239,7 @@ fn mcp_request(workspace: &Path, arguments: &Value) -> Result<Value, String> {
         .get("map_ports")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if peer.is_none() && !discover {
+    if peers.is_empty() && !discover {
         return Err(
             "pass peer (endpoint-id@host:port) or discover:true. Nothing was contacted.".into(),
         );
@@ -151,7 +253,8 @@ fn mcp_request(workspace: &Path, arguments: &Value) -> Result<Value, String> {
     let info = block_on(request(
         &dir,
         workspace,
-        peer.as_deref(),
+        &peers,
+        all_peers,
         &SessionOpts {
             bind: None,
             mdns: discover,
@@ -247,15 +350,30 @@ fn cmd_request(args: NetworkRequestArgs) -> Result<(), String> {
     let dir = state_dir(args.state_dir.as_deref())?;
     let workspace = args.workspace.unwrap_or_else(|| PathBuf::from("."));
     let session = session_opts(args.bind.as_deref(), args.no_mdns, args.map_ports)?;
-    let info = block_on(request(&dir, &workspace, args.peer.as_deref(), &session))?;
+    let info = block_on(request(
+        &dir,
+        &workspace,
+        &args.peer,
+        args.all_peers,
+        &session,
+    ))?;
     if args.json {
         println!("{}", request_json(&info));
     } else {
         println!(
             "Verified the signature. Imported {}, already had {}, quarantined {}.",
-            info.imported, info.deduped, info.quarantined
+            info.counts.imported, info.counts.deduped, info.counts.quarantined
         );
-        if info.quarantined > 0 {
+        if info.peers.len() > 1 {
+            let empty = info.count_peers(PeerStatus::Empty);
+            let failed = info.count_peers(PeerStatus::Error);
+            println!(
+                "Peers contacted: {} ({} succeeded, {empty} empty, {failed} failed).",
+                info.peers.len(),
+                info.count_peers(PeerStatus::Ok)
+            );
+        }
+        if info.counts.quarantined > 0 {
             println!("Quarantined memories stay out of retrieval until you accept them.");
         }
         println!("Nothing is listening now.");
@@ -515,76 +633,193 @@ async fn share(
 async fn request(
     dir: &Path,
     workspace: &Path,
-    peer: Option<&str>,
+    peers: &[String],
+    all_peers: bool,
     session: &SessionOpts,
 ) -> Result<RequestInfo, String> {
     let online = open_endpoint(dir, session).await?;
-    let targets = dial_targets(&online, peer, session.mdns)?;
-    let trust = load_trust(dir)?;
+    let targets = dial_targets(&online, peers, session.mdns)?;
+    let multi = all_peers || peers.len() > 1;
     let mut grants = MountGrants::default();
     grants.allow_write(MountLevel::Repo);
-    let mut imported = 0;
-    let mut deduped = 0;
-    let mut quarantined = 0;
-    let mut superseded = 0;
-    let mut digest = String::new();
-    let mut last_err = String::from("no peer could be reached");
-    for target in targets {
-        let announcements = match tokio::time::timeout(
-            Duration::from_secs(20),
-            online.endpoint.exchange_announcements(target.clone()),
-        )
-        .await
-        {
-            Ok(Ok(items)) => items,
-            Ok(Err(err)) => {
-                last_err = err;
-                continue;
+    let destination = PullDestination {
+        workspace,
+        grants,
+        trust: load_trust(dir)?,
+    };
+    let (endpoint, results) = if multi {
+        request_many(online.endpoint, targets, &destination).await
+    } else {
+        let mut results = Vec::new();
+        for target in targets {
+            let announcements = exchange_announcements(&online.endpoint, &target).await;
+            let result = destination
+                .import_peer(&online.endpoint, &target, announcements, false)
+                .await;
+            let succeeded = result.status == PeerStatus::Ok;
+            results.push(result);
+            if succeeded {
+                break;
             }
-            Err(_) => {
-                last_err = "timed out contacting that peer".into();
-                continue;
+        }
+        (online.endpoint, results)
+    };
+    if results.iter().any(|peer| peer.status == PeerStatus::Ok) {
+        let _ = absorb_roster_file(dir, &online.state);
+    }
+    endpoint.close().await;
+
+    if !results.iter().any(|peer| peer.status == PeerStatus::Ok) {
+        if !multi {
+            return Err(results
+                .into_iter()
+                .next_back()
+                .and_then(|peer| peer.error)
+                .unwrap_or_else(|| "peer is not sharing a repo pack".into()));
+        }
+        let details = results
+            .iter()
+            .map(|peer| {
+                format!(
+                    "{}: {}",
+                    peer.endpoint_id,
+                    peer.error
+                        .as_deref()
+                        .unwrap_or("peer is not sharing any repo memories")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!("no peer supplied a repo pack: {details}"));
+    }
+
+    let mut counts = ImportCounts::default();
+    let mut digest = String::new();
+    for peer in &results {
+        counts.add(&peer.counts);
+        if let Some(value) = &peer.digest {
+            digest = value.clone();
+        }
+    }
+    Ok(RequestInfo {
+        digest,
+        counts,
+        peers: results,
+    })
+}
+
+struct PullDestination<'a> {
+    workspace: &'a Path,
+    grants: MountGrants,
+    trust: TrustStore,
+}
+
+impl PullDestination<'_> {
+    async fn import_peer(
+        &self,
+        endpoint: &BusEndpoint,
+        target: &EndpointAddr,
+        announcements: Result<Vec<Announcement>, String>,
+        multi: bool,
+    ) -> PeerResult {
+        let mut result = PeerResult::new(target);
+        let announcements = match announcements {
+            Ok(announcements) => announcements,
+            Err(error) => {
+                result.fail(error);
+                return result;
             }
         };
-        let wanted: Vec<_> = announcements
+        for item in announcements
             .into_iter()
             .filter(|item| repo_only(&item.scopes))
-            .collect();
-        if wanted.is_empty() {
-            last_err = "peer is not sharing a repo pack".into();
-            continue;
-        }
-        for item in wanted {
-            let summary = kimetsu_sdk::request_pack(
-                &online.endpoint,
+        {
+            let fetch = kimetsu_sdk::request_pack(
+                endpoint,
                 PackRequest {
                     peer: target.clone(),
                     digest: item.digest.clone(),
                     destination: MountLevel::Repo,
-                    grants: grants.clone(),
-                    trust: trust.clone(),
-                    brain: workspace.to_path_buf(),
+                    grants: self.grants.clone(),
+                    trust: self.trust.clone(),
+                    brain: self.workspace.to_path_buf(),
                 },
-            )
-            .await?;
-            imported += summary.imported;
-            deduped += summary.deduped;
-            quarantined += summary.quarantined;
-            superseded += summary.superseded;
-            digest = item.digest;
+            );
+            let imported = if multi {
+                tokio::time::timeout(PEER_TIMEOUT, fetch)
+                    .await
+                    .unwrap_or_else(|_| Err("timed out requesting a pack from that peer".into()))
+            } else {
+                fetch.await
+            };
+            match imported {
+                Ok(summary) => {
+                    let counts = ImportCounts::from(summary);
+                    if !multi || !counts.is_empty() {
+                        result.status = PeerStatus::Ok;
+                        result.digest = Some(item.digest);
+                    }
+                    result.counts.add(&counts);
+                }
+                Err(error) => {
+                    result.fail(error);
+                    break;
+                }
+            }
         }
-        let _ = absorb_roster_file(dir, &online.state);
-        online.endpoint.close().await;
-        return Ok(RequestInfo {
-            digest,
-            imported,
-            deduped,
-            quarantined,
-            superseded,
-        });
+        result
     }
-    online.endpoint.close().await;
-    Err(last_err)
+}
+
+async fn exchange_announcements(
+    endpoint: &BusEndpoint,
+    target: &EndpointAddr,
+) -> Result<Vec<Announcement>, String> {
+    tokio::time::timeout(
+        PEER_TIMEOUT,
+        endpoint.exchange_announcements(target.clone()),
+    )
+    .await
+    .unwrap_or_else(|_| Err("timed out contacting that peer".into()))
+}
+
+async fn request_many(
+    endpoint: BusEndpoint,
+    targets: Vec<EndpointAddr>,
+    destination: &PullDestination<'_>,
+) -> (BusEndpoint, Vec<PeerResult>) {
+    let endpoint = Arc::new(endpoint);
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, target) in targets.iter().cloned().enumerate() {
+        let endpoint = Arc::clone(&endpoint);
+        tasks.spawn(async move { (index, exchange_announcements(&endpoint, &target).await) });
+    }
+
+    let mut results: Vec<_> = targets.iter().map(|_| None).collect();
+    while let Some(task) = tasks.join_next().await {
+        if let Ok((index, announcements)) = task {
+            results[index] = Some(
+                destination
+                    .import_peer(&endpoint, &targets[index], announcements, true)
+                    .await,
+            );
+        }
+    }
+    let results = results
+        .into_iter()
+        .zip(&targets)
+        .map(|(result, target)| {
+            result.unwrap_or_else(|| {
+                let mut peer = PeerResult::new(target);
+                peer.fail("announcement task did not finish".into());
+                peer
+            })
+        })
+        .collect();
+    (
+        Arc::into_inner(endpoint).expect("all announcement tasks have joined"),
+        results,
+    )
 }
 
 fn repo_only(scopes: &[String]) -> bool {
@@ -593,14 +828,19 @@ fn repo_only(scopes: &[String]) -> bool {
 
 fn dial_targets(
     online: &Online,
-    peer: Option<&str>,
+    peers: &[String],
     mdns: bool,
-) -> Result<Vec<kimetsu_bus::EndpointAddr>, String> {
-    if let Some(peer) = peer {
-        let (id, socket) = parse_peer(peer)?;
-        return Ok(vec![
-            kimetsu_bus::EndpointAddr::new(id).with_ip_addr(socket),
-        ]);
+) -> Result<Vec<EndpointAddr>, String> {
+    if !peers.is_empty() {
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        for peer in peers {
+            let (id, socket) = parse_peer(peer)?;
+            if seen.insert(id) {
+                targets.push(EndpointAddr::new(id).with_ip_addr(socket));
+            }
+        }
+        return Ok(targets);
     }
     if !mdns {
         return Err(
@@ -615,7 +855,7 @@ fn dial_targets(
         .iter()
         .map(|entry| entry.endpoint_id)
         .filter(|id| *id != me)
-        .map(kimetsu_bus::EndpointAddr::new)
+        .map(EndpointAddr::new)
         .collect();
     if others.is_empty() {
         return Err("nobody else is on this network yet".into());
@@ -957,11 +1197,16 @@ fn request_json(info: &RequestInfo) -> Value {
     json!({
         "verified": true,
         "digest": info.digest,
-        "imported": info.imported,
-        "deduped": info.deduped,
-        "quarantined": info.quarantined,
-        "superseded": info.superseded,
+        "imported": info.counts.imported,
+        "deduped": info.counts.deduped,
+        "quarantined": info.counts.quarantined,
+        "superseded": info.counts.superseded,
         "listening": false,
+        "peers_contacted": info.peers.len(),
+        "peers_succeeded": info.count_peers(PeerStatus::Ok),
+        "peers_failed": info.count_peers(PeerStatus::Error),
+        "peers_empty": info.count_peers(PeerStatus::Empty),
+        "peers": info.peers,
     })
 }
 

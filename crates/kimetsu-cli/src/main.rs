@@ -2356,9 +2356,13 @@ struct NetworkShareArgs {
 
 #[derive(Debug, Args)]
 struct NetworkRequestArgs {
-    /// Sharer's `endpoint-id@host:port` line. Without it, local discovery is used.
+    /// Sharer's `endpoint-id@host:port` line. Repeat to pull from multiple peers.
+    /// Without it, local discovery is used.
     #[arg(long)]
-    peer: Option<String>,
+    peer: Vec<String>,
+    /// Pull from all eligible peers and report empty or failed requests separately.
+    #[arg(long)]
+    all_peers: bool,
     /// Where network keys live. Defaults to ~/.kimetsu/network.
     #[arg(long)]
     state_dir: Option<PathBuf>,
