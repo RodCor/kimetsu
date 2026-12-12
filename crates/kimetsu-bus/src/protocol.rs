@@ -34,6 +34,7 @@ pub const FRAME_REJECT: u8 = 5;
 pub const FRAME_ROSTER_SYNC: u8 = 6;
 pub const FRAME_ROSTER: u8 = 7;
 
+const MAX_HELLO_FRAME: usize = 128;
 const MAX_CONTROL_FRAME: usize = 16 * 1024;
 /// One signed roster. Larger than a control frame, far below a pack.
 pub const MAX_ROSTER_BYTES: usize = 64 * 1024;
@@ -270,11 +271,35 @@ pub async fn write_frame(
 }
 
 pub async fn read_frame(recv: &mut (impl AsyncRead + Unpin)) -> Result<(u8, Vec<u8>), FrameError> {
+    read_frame_inner(recv, None).await
+}
+
+pub(crate) async fn read_expected_frame(
+    recv: &mut (impl AsyncRead + Unpin),
+    expected: FrameKind,
+) -> Result<Vec<u8>, FrameError> {
+    read_frame_inner(recv, Some(expected))
+        .await
+        .map(|(_, body)| body)
+}
+
+async fn read_frame_inner(
+    recv: &mut (impl AsyncRead + Unpin),
+    expected: Option<FrameKind>,
+) -> Result<(u8, Vec<u8>), FrameError> {
     let mut header = [0u8; 5];
     recv.read_exact(&mut header)
         .await
         .map_err(|err| FrameError::Io(format!("frame read: {err}")))?;
     let kind = header[0];
+    if let Some(expected) = expected
+        && kind != expected.type_byte()
+    {
+        return Err(FrameError::Invalid(format!(
+            "expected {} frame",
+            expected.name()
+        )));
+    }
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     // Unknown type: read at most a control-sized body so a huge claim
     // cannot allocate, then the caller drops the peer.
@@ -296,7 +321,9 @@ pub async fn read_frame(recv: &mut (impl AsyncRead + Unpin)) -> Result<(u8, Vec<
 }
 
 fn body_limit(kind: u8) -> usize {
-    if kind == FRAME_PACK {
+    if kind == FRAME_HELLO {
+        MAX_HELLO_FRAME
+    } else if kind == FRAME_PACK {
         64 + MAX_PACK_BYTES
     } else if kind == FRAME_ROSTER {
         MAX_ROSTER_BYTES
@@ -312,6 +339,27 @@ fn is_hex_64(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_frame_checks_kind_and_hello_size_before_reading_the_body() {
+        let oversized_hello = [FRAME_HELLO, 0, 0, 0, 129];
+        let wrong_frame = [FRAME_ANNOUNCE, 0, 0, 0, 1];
+        for header in [oversized_hello, wrong_frame] {
+            assert!(matches!(
+                read_expected_frame(&mut header.as_slice(), FrameKind::Hello).await,
+                Err(FrameError::Invalid(_))
+            ));
+        }
+        let hello = encode_hello(&"ab".repeat(32)).unwrap();
+        let mut frame = Vec::new();
+        write_frame(&mut frame, FRAME_HELLO, &hello).await.unwrap();
+        assert_eq!(
+            read_expected_frame(&mut frame.as_slice(), FrameKind::Hello)
+                .await
+                .unwrap(),
+            hello
+        );
+    }
 
     #[test]
     fn legal_frames_have_no_repository_operation() {

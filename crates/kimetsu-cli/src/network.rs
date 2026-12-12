@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{self, BufRead, IsTerminal};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -246,9 +247,7 @@ fn mcp_request(workspace: &Path, arguments: &Value) -> Result<Value, String> {
     }
     let dir = state_dir(None)?;
     if !state_path(&dir).exists() {
-        return Err(
-            "not on a network. Run `kimetsu network join <code>`. Nothing was contacted.".into(),
-        );
+        return Err("not on a network. Run `kimetsu network join`. Nothing was contacted.".into());
     }
     let info = block_on(request(
         &dir,
@@ -287,7 +286,17 @@ fn cmd_invite(args: NetworkInviteArgs) -> Result<(), String> {
 
 fn cmd_join(args: NetworkJoinArgs) -> Result<(), String> {
     let dir = state_dir(args.state_dir.as_deref())?;
-    let group = join(&dir, &args.code)?;
+    let code = match args.code {
+        Some(code) => code,
+        None => {
+            let stdin = io::stdin();
+            let prompted = stdin
+                .is_terminal()
+                .then(|| rpassword::prompt_password("Network join code: "));
+            read_join_code(prompted, stdin.lock())?
+        }
+    };
+    let group = join(&dir, code.trim())?;
     if args.json {
         println!(
             "{}",
@@ -298,6 +307,52 @@ fn cmd_join(args: NetworkJoinArgs) -> Result<(), String> {
         println!("Run `kimetsu network share` to send, or `kimetsu network request` to fetch.");
     }
     Ok(())
+}
+
+fn read_join_code(
+    prompted: Option<io::Result<String>>,
+    input: impl BufRead,
+) -> Result<String, String> {
+    if let Some(result) = prompted {
+        match result {
+            Ok(code) => return Ok(code),
+            Err(err) if hidden_join_input_unavailable(&err) => eprintln!(
+                "Hidden input unavailable. Enter the network join code (input may be visible):"
+            ),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err("network join code input canceled".into());
+            }
+            Err(err) => return Err(format!("could not read the network join code: {err}")),
+        }
+    }
+    const MAX_JOIN_CODE_BYTES: u64 = 256 * 1024;
+    let mut code = String::new();
+    input
+        .take(MAX_JOIN_CODE_BYTES + 1)
+        .read_line(&mut code)
+        .map_err(|err| format!("could not read the network join code: {err}"))?;
+    if code.len() as u64 > MAX_JOIN_CODE_BYTES {
+        return Err("network join code is too long".into());
+    }
+    Ok(code)
+}
+
+fn hidden_join_input_unavailable(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ENXIO) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32) {
+        return true;
+    }
+    false
 }
 
 fn cmd_status(args: NetworkStatusArgs) -> Result<(), String> {
@@ -317,7 +372,7 @@ fn cmd_status(args: NetworkStatusArgs) -> Result<(), String> {
     } else {
         println!("Peer network: not joined. Nothing is listening.");
         println!(
-            "Create a code with `kimetsu network invite`, or join one with `kimetsu network join <code>`."
+            "Create a code with `kimetsu network invite`, or join one with `kimetsu network join`."
         );
     }
     Ok(())
@@ -1075,9 +1130,8 @@ fn state_path(dir: &Path) -> PathBuf {
 }
 
 fn load_state(dir: &Path) -> Result<StateFile, String> {
-    let raw = fs::read_to_string(state_path(dir)).map_err(|err| {
-        format!("not on a network ({err}). Run `kimetsu network join <code>` first.")
-    })?;
+    let raw = fs::read_to_string(state_path(dir))
+        .map_err(|err| format!("not on a network ({err}). Run `kimetsu network join` first."))?;
     let state: StateFile =
         serde_json::from_str(&raw).map_err(|err| format!("network state: {err}"))?;
     if state.kimetsu_network != 1 {
@@ -1221,6 +1275,49 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_falls_back_to_stdin_when_hidden_input_fails() {
+        let prompt_error = io::Error::new(io::ErrorKind::Unsupported, "no console");
+        let stdin = &b"invite-code\nignored\n"[..];
+        assert_eq!(
+            read_join_code(Some(Err(prompt_error)), stdin).unwrap(),
+            "invite-code\n"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn join_falls_back_to_stdin_without_a_controlling_terminal() {
+        let prompt_error = io::Error::from_raw_os_error(libc::ENXIO);
+        let stdin = &b"invite-code\n"[..];
+        assert_eq!(
+            read_join_code(Some(Err(prompt_error)), stdin).unwrap(),
+            "invite-code\n"
+        );
+    }
+
+    #[test]
+    fn join_does_not_read_stdin_after_hidden_input_cancellation_or_io_failure() {
+        for (kind, expected) in [
+            (
+                io::ErrorKind::UnexpectedEof,
+                "network join code input canceled",
+            ),
+            (
+                io::ErrorKind::PermissionDenied,
+                "could not read the network join code: prompt failure",
+            ),
+        ] {
+            let mut stdin = &b"invite-code\n"[..];
+            let prompt_error = io::Error::new(kind, "prompt failure");
+            assert_eq!(
+                read_join_code(Some(Err(prompt_error)), &mut stdin).unwrap_err(),
+                expected
+            );
+            assert_eq!(stdin, b"invite-code\n");
+        }
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(

@@ -296,6 +296,35 @@ async fn relay_path_still_verifies_before_import() {
 }
 
 #[tokio::test]
+async fn publish_refuses_pack_above_decoded_network_limit() {
+    let built = members(&[MountLevel::Repo], true);
+    let server = bind_one(
+        built.server_key,
+        built.roster,
+        BusRelay::Disabled,
+        false,
+        "publish-limit",
+    )
+    .await;
+    let json = built
+        .signer
+        .seal_json(
+            &manifest(),
+            &["repo".into()],
+            &[memory("repo", "publish fixture")],
+        )
+        .unwrap();
+    let mut padded = " ".repeat(32 * 1024 * 1024);
+    padded.push_str(&json);
+    let gzip = signed_pack::encode_gzip(&padded).unwrap();
+    assert!(gzip.len() <= protocol::MAX_PACK_BYTES);
+    let err = server.publish_pack(&gzip, &built.signer).unwrap_err();
+    assert!(err.starts_with("decoded pack exceeds "), "{err}");
+    assert!(server.presence().list().unwrap().is_empty());
+    server.close().await;
+}
+
+#[tokio::test]
 async fn sdk_request_pack_reaches_the_bus() {
     let built = members(&[MountLevel::Repo], false);
     let server = bind_one(
@@ -348,6 +377,42 @@ async fn fetch_verified_refuses_a_stranger_before_any_pack() {
     assert!(err.contains("before dial"), "{err}");
     server.close().await;
     client.close().await;
+}
+
+#[tokio::test]
+async fn incomplete_roster_handshake_has_a_deadline() {
+    let built = members(&[MountLevel::Repo], true);
+    let server = bind_one(
+        built.server_key,
+        built.roster,
+        BusRelay::Disabled,
+        false,
+        "deadline",
+    )
+    .await;
+    let peer = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .alpns(vec![protocol::ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let connection = peer
+        .connect(server.direct_addr().await.unwrap(), protocol::ALPN)
+        .await
+        .unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    let hello = protocol::encode_hello(&"ab".repeat(32)).unwrap();
+    protocol::write_frame(&mut send, protocol::FRAME_HELLO, &hello)
+        .await
+        .unwrap();
+    let (kind, _) = protocol::read_frame(&mut recv).await.unwrap();
+    assert_eq!(kind, protocol::FRAME_ROSTER_SYNC);
+
+    tokio::time::timeout(Duration::from_secs(8), connection.closed())
+        .await
+        .expect("unfinished roster handshake must be closed");
+    assert_eq!(server.stats().protocol_drops, 1);
+    server.close().await;
 }
 
 #[tokio::test]

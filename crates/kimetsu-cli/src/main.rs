@@ -2312,8 +2312,9 @@ struct NetworkInviteArgs {
 
 #[derive(Debug, Args)]
 struct NetworkJoinArgs {
-    /// Code printed by `kimetsu network invite`.
-    code: String,
+    /// Legacy input. Prefer omitting the code to read it privately from the terminal
+    /// or from stdin: positional codes can appear in shell history and process listings.
+    code: Option<String>,
     /// Where network keys live. Defaults to ~/.kimetsu/network.
     #[arg(long)]
     state_dir: Option<PathBuf>,

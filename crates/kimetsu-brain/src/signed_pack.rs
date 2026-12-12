@@ -45,6 +45,7 @@ pub const CANONICAL_JSON_PROFILE: &str = "kimetsu-canon-json/1";
 
 /// Ed25519 message profile pinned by F1.
 pub const ED25519_PROFILE: &str = "ed25519-rfc8032-verify-strict";
+const MAX_DECODED_NETWORK_PACK_BYTES: usize = 32 * 1024 * 1024;
 
 const LEGAL_SCOPES: &[&str] = &["org", "repo", "run", "session", "skill", "user"];
 
@@ -363,15 +364,37 @@ pub fn verify_ed25519(public_hex: &str, message: &[u8], signature_hex: &str) -> 
 /// Gunzip when the gzip magic is present. Plain UTF-8 is accepted so a
 /// canonical JSON document verifies without a compressor in the digest.
 pub fn decode_pack_bytes(bytes: &[u8]) -> Result<String, String> {
+    decode_pack_bytes_with_limit(bytes, None)
+}
+
+/// Decode a pack for the peer protocol, enforcing a limit before JSON parsing.
+pub fn decode_network_pack_bytes(bytes: &[u8]) -> Result<String, String> {
+    decode_pack_bytes_with_limit(bytes, Some(MAX_DECODED_NETWORK_PACK_BYTES))
+}
+
+fn decode_pack_bytes_with_limit(bytes: &[u8], limit: Option<usize>) -> Result<String, String> {
+    let check_size = |len| {
+        if let Some(limit) = limit
+            && len > limit
+        {
+            return Err(format!("decoded pack exceeds {limit} bytes"));
+        }
+        Ok(())
+    };
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         use flate2::read::GzDecoder;
         use std::io::Read;
-        let mut out = String::new();
-        GzDecoder::new(bytes)
-            .read_to_string(&mut out)
-            .map_err(|e| format!("bad gzip: {e}"))?;
-        return Ok(out);
+        let mut decoder = GzDecoder::new(bytes);
+        let mut out = Vec::new();
+        match limit {
+            Some(limit) => decoder.take(limit as u64 + 1).read_to_end(&mut out),
+            None => decoder.read_to_end(&mut out),
+        }
+        .map_err(|e| format!("bad gzip: {e}"))?;
+        check_size(out.len())?;
+        return String::from_utf8(out).map_err(|e| format!("pack is not UTF-8: {e}"));
     }
+    check_size(bytes.len())?;
     String::from_utf8(bytes.to_vec()).map_err(|e| format!("pack is not UTF-8: {e}"))
 }
 
@@ -778,6 +801,30 @@ fn hex_val(byte: u8) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_decode_bounds_plain_and_gzip_before_parsing_json() {
+        let text = "é".repeat(32);
+        let gzip = encode_gzip(&text).unwrap();
+        for input in [text.as_bytes(), gzip.as_slice()] {
+            assert_eq!(decode_pack_bytes_with_limit(input, Some(64)).unwrap(), text);
+            assert_eq!(
+                decode_pack_bytes_with_limit(input, Some(62)).unwrap_err(),
+                "decoded pack exceeds 62 bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn local_pack_decode_accepts_archives_above_network_limit() {
+        let size = MAX_DECODED_NETWORK_PACK_BYTES + 1;
+        let gzip = encode_gzip(&"a".repeat(size)).unwrap();
+        assert_eq!(
+            decode_network_pack_bytes(&gzip).unwrap_err(),
+            format!("decoded pack exceeds {MAX_DECODED_NETWORK_PACK_BYTES} bytes")
+        );
+        assert_eq!(decode_pack_bytes(&gzip).unwrap().len(), size);
+    }
     use crate::mount::{self, MountGrants};
     use crate::packs::{self, ImportSummary};
     use crate::project::{self, load_project_readonly};

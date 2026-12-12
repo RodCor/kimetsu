@@ -188,6 +188,46 @@ fn mcp_status_is_quiet_until_a_request_names_a_peer() {
 }
 
 #[test]
+fn join_accepts_a_code_from_stdin_without_passing_it_in_argv() {
+    let founder_state = scratch("stdin-founder");
+    let member_state = scratch("stdin-member");
+    let invited = run(&[
+        "network",
+        "invite",
+        "--json",
+        "--state-dir",
+        founder_state.to_str().unwrap(),
+    ]);
+    assert!(invited.status.success());
+    let invite: serde_json::Value = serde_json::from_slice(&invited.stdout).unwrap();
+    let mut child = Command::new(bin())
+        .args(["network", "join", "--json", "--state-dir"])
+        .arg(&member_state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        invite["code"].as_str().unwrap()
+    )
+    .unwrap();
+    let joined = child.wait_with_output().unwrap();
+    assert!(
+        joined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&joined.stdout).unwrap();
+    assert_eq!(result["joined"], true);
+    assert_eq!(result["listening"], false);
+    fs::remove_dir_all(founder_state).unwrap();
+    fs::remove_dir_all(member_state).unwrap();
+}
+
+#[test]
 fn two_nodes_invite_join_share_request_then_leave() {
     unsafe { std::env::set_var("KIMETSU_USER_BRAIN", "0") };
     let lesson = "LOOPBACK_PACK_LESSON signed repo fact for the network test";
