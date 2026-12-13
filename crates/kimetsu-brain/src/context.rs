@@ -1477,7 +1477,7 @@ fn memory_candidates(
     #[cfg(feature = "embeddings")]
     if let Some(qe) = query_embedding {
         // FTS candidates (may be empty if no lexical matches).
-        let fts_candidates = if let Some(fts_query) = fts_query(query) {
+        let fts_candidates = if let Some(fts_query) = memory_fts_query(conn, query)? {
             memory_fts_candidates(
                 conn,
                 &query_tokens,
@@ -1502,8 +1502,8 @@ fn memory_candidates(
         ));
     }
 
-    // Lean (NoopEmbedder) path: unchanged — FTS then recency fallback.
-    if let Some(fts_query) = fts_query(query) {
+    // Lean (NoopEmbedder) path: FTS then recency fallback.
+    if let Some(fts_query) = memory_fts_query(conn, query)? {
         let candidates = memory_fts_candidates(
             conn,
             &query_tokens,
@@ -2819,14 +2819,44 @@ pub(crate) fn fts_query(query: &str) -> Option<String> {
     if tokens.is_empty() {
         return None;
     }
-    Some(
-        tokens
-            .into_iter()
-            .take(12)
-            .map(|token| format!("{token}*"))
-            .collect::<Vec<_>>()
-            .join(" OR "),
-    )
+    Some(fts_or_terms(tokens.into_iter().take(FTS_MAX_TERMS)))
+}
+
+/// Number of OR terms in a memory FTS MATCH expression.
+const FTS_MAX_TERMS: usize = 12;
+
+fn fts_or_terms(tokens: impl Iterator<Item = String>) -> String {
+    tokens
+        .map(|token| format!("{token}*"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// [`fts_query`] for memory candidates. A query with more than
+/// `FTS_MAX_TERMS` tokens keeps its highest-IDF content tokens instead of
+/// its first ones, so a long task prompt is matched on its topical words
+/// rather than on its preamble. Shorter queries are unchanged.
+fn memory_fts_query(conn: &Connection, query: &str) -> KimetsuResult<Option<String>> {
+    if query_tokens(query).len() <= FTS_MAX_TERMS {
+        return Ok(fts_query(query));
+    }
+    let content = content_tokens(query);
+    if content.is_empty() {
+        return Ok(fts_query(query));
+    }
+    let idf = corpus_token_idf(conn, &content)?;
+    let weight = |i: usize| idf.get(&content[i]).copied().unwrap_or(0.0);
+    // Zero-IDF tokens are absent from, or present in every, memory: no signal.
+    let mut ranked: Vec<usize> = (0..content.len()).filter(|&i| weight(i) > 0.0).collect();
+    if ranked.is_empty() {
+        return Ok(fts_query(query));
+    }
+    ranked.sort_by(|&a, &b| weight(b).total_cmp(&weight(a)).then(a.cmp(&b)));
+    ranked.truncate(FTS_MAX_TERMS);
+    ranked.sort_unstable();
+    Ok(Some(fts_or_terms(
+        ranked.into_iter().map(|i| content[i].clone()),
+    )))
 }
 
 /// D1e: candidate-stage MMR using embedding cosine similarity as the
@@ -4919,6 +4949,58 @@ mod tests {
             handles,
             vec!["memory:m_release"],
             "only the on-topic memory should clear the floor"
+        );
+    }
+
+    #[test]
+    fn memory_fts_matches_long_query_on_topical_words_not_preamble() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory");
+        crate::schema::initialize(&conn).expect("init schema");
+        let insert = |id: &str, text: &str| {
+            let norm = kimetsu_core::memory::normalize_memory_text(text);
+            conn.execute(
+                "INSERT INTO memories (
+                     memory_id, scope, kind, text, normalized_text, confidence,
+                     source_event_id, provenance_snapshot_json, created_at,
+                     use_count, usefulness_score, embedding, embedding_model
+                 )
+                 VALUES (?1, 'global_user', 'convention', ?2, ?3, 0.9, NULL, '{}',
+                         '2026-06-01T00:00:00Z', 0, 0.0, NULL, NULL)",
+                rusqlite::params![id, text, norm],
+            )
+            .expect("insert memory");
+            conn.execute(
+                "INSERT INTO memories_fts (memory_id, text, kind, scope)
+                 VALUES (?1, ?2, 'convention', 'global_user')",
+                rusqlite::params![id, text],
+            )
+            .expect("insert fts");
+        };
+        insert(
+            "m_docs",
+            "New public APIs need a docstring example that runs as written",
+        );
+        let preamble = "message author handle enrico letta calendar sprint planning audit \
+                        review notes thread status";
+        for i in 0..6 {
+            insert(&format!("m_noise{i}"), preamble);
+        }
+        let query = format!(
+            "{preamble}: please add partial_structure and document the public docstring example"
+        );
+        assert!(!fts_query(&query).unwrap().contains("docstr"));
+        let fts = memory_fts_query(&conn, &query).unwrap().unwrap();
+        for topical in ["public*", "docstr*", "example*"] {
+            assert!(fts.contains(topical), "{fts}");
+        }
+        assert!(
+            !fts.contains("partial_structure"),
+            "absent tokens carry no signal: {fts}"
+        );
+        assert_eq!(
+            memory_fts_query(&conn, "public docstring example").unwrap(),
+            fts_query("public docstring example"),
+            "short queries keep the original FTS expression"
         );
     }
 
