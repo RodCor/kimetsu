@@ -2844,9 +2844,9 @@ fn memory_fts_query(conn: &Connection, query: &str) -> KimetsuResult<Option<Stri
     if content.is_empty() {
         return Ok(fts_query(query));
     }
-    let idf = corpus_token_idf(conn, &content)?;
+    let idf = live_token_idf(conn, &content)?;
     let weight = |i: usize| idf.get(&content[i]).copied().unwrap_or(0.0);
-    // Zero-IDF tokens are absent from, or present in every, memory: no signal.
+    // Zero-IDF tokens are absent from, or present in every, live memory: no signal.
     let mut ranked: Vec<usize> = (0..content.len()).filter(|&i| weight(i) > 0.0).collect();
     if ranked.is_empty() {
         return Ok(fts_query(query));
@@ -2857,6 +2857,44 @@ fn memory_fts_query(conn: &Connection, query: &str) -> KimetsuResult<Option<Stri
     Ok(Some(fts_or_terms(
         ranked.into_iter().map(|i| content[i].clone()),
     )))
+}
+
+/// IDF over the memories `memory_fts_candidates` can return (not invalidated,
+/// not superseded, inside their validity window), so FTS term selection never
+/// spends a slot on a word only expired or superseded memories contain.
+/// Tokens in no live memory, or in every one, get 0.
+fn live_token_idf(conn: &Connection, tokens: &[String]) -> KimetsuResult<HashMap<String, f32>> {
+    const LIVE: &str = "m.invalidated_at IS NULL
+          AND m.superseded_by IS NULL
+          AND (m.valid_from IS NULL OR julianday(m.valid_from) <= julianday('now'))
+          AND (m.valid_to IS NULL OR julianday(m.valid_to) > julianday('now'))";
+    let n: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM memories_fts JOIN memories m USING(memory_id) WHERE {LIVE}"),
+        [],
+        |r| r.get(0),
+    )?;
+    let mut idf = HashMap::new();
+    if n == 0 {
+        return Ok(idf);
+    }
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT COUNT(DISTINCT m.memory_id) FROM memories_fts JOIN memories m USING(memory_id)
+         WHERE memories_fts MATCH ?1 AND {LIVE}"
+    ))?;
+    for token in tokens {
+        if idf.contains_key(token) {
+            continue;
+        }
+        let pattern = format!("text : \"{}\"*", token.replace('"', "\"\""));
+        let df: i64 = stmt.query_row(params![pattern], |r| r.get(0))?;
+        let weight = if df == 0 {
+            0.0
+        } else {
+            (((n + 1) as f32) / ((df + 1) as f32)).ln().max(0.0)
+        };
+        idf.insert(token.clone(), weight);
+    }
+    Ok(idf)
 }
 
 /// D1e: candidate-stage MMR using embedding cosine similarity as the
@@ -4996,6 +5034,21 @@ mod tests {
         assert!(
             !fts.contains("partial_structure"),
             "absent tokens carry no signal: {fts}"
+        );
+
+        insert("m_expired", "Zanzibar quokka vellichor retired guidance");
+        conn.execute(
+            "UPDATE memories SET valid_to = '2020-01-01T00:00:00Z' WHERE memory_id = 'm_expired'",
+            [],
+        )
+        .expect("expire memory");
+        let fts = memory_fts_query(&conn, &format!("{query} zanzibar quokka vellichor"))
+            .unwrap()
+            .unwrap();
+        assert!(fts.contains("docstr*"), "{fts}");
+        assert!(
+            !fts.contains("zanzibar"),
+            "expired-only words carry no signal: {fts}"
         );
         assert_eq!(
             memory_fts_query(&conn, "public docstring example").unwrap(),
