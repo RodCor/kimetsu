@@ -1240,7 +1240,7 @@ mod tests {
                 &pack_manifest(),
                 &["repo".into()],
                 &parking,
-                &[link.clone()],
+                std::slice::from_ref(&link),
             )
             .unwrap();
         let trusted = import_signed_pack(
