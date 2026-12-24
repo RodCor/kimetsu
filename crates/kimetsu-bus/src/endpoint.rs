@@ -402,8 +402,12 @@ impl BusEndpoint {
         };
         // Verify before any store call. A signer the roster did not publish
         // still does not reach import_signed_pack (that would quarantine).
+        #[cfg(test)]
+        let verification_started = std::time::Instant::now();
         let json = signed_pack::decode_network_pack_bytes(&gzip)?;
         let verified = signed_pack::verify_pack_json(&json)?;
+        #[cfg(test)]
+        pull_profile::record(|stages| stages.receiver_verify = verification_started.elapsed());
         if verified.digest_hex != digest {
             return Err("pack digest does not match the announcement".into());
         }
@@ -455,6 +459,9 @@ impl BusEndpoint {
         }
         let fetched = self.fetch_verified(request.peer, &request.digest).await?;
         // Signature and scope checks finish inside import_signed_pack, before SQL.
+        #[cfg(test)]
+        let _import_timer =
+            pull_profile::Timer::start(|stages, elapsed| stages.signed_import = elapsed);
         kimetsu_brain::mount::import_signed_pack(
             &request.brain,
             &request.grants,
@@ -485,6 +492,8 @@ impl BusEndpoint {
         peer: EndpointAddr,
         digest: Option<String>,
     ) -> Result<Dialed, String> {
+        #[cfg(test)]
+        let hello_started = std::time::Instant::now();
         let endpoint = self.router.endpoint();
         let connection = endpoint
             .connect(peer, protocol::ALPN)
@@ -561,6 +570,11 @@ impl BusEndpoint {
 
         let mut payload = None;
         if let Some(digest) = digest {
+            #[cfg(test)]
+            let transfer_started = {
+                pull_profile::record(|stages| stages.fetch_hello = hello_started.elapsed());
+                std::time::Instant::now()
+            };
             let request = protocol::encode_digest(&digest)?;
             protocol::write_frame(&mut send, protocol::FRAME_REQUEST_PACK, &request).await?;
             let (kind, body) = read_peer(&mut recv).await?;
@@ -581,6 +595,8 @@ impl BusEndpoint {
                     return Err("peer response is not a pack".into());
                 }
             }
+            #[cfg(test)]
+            pull_profile::record(|stages| stages.transfer_with_verify = transfer_started.elapsed());
         }
         send.finish().map_err(|err| format!("finish: {err}"))?;
         Ok(Dialed {
@@ -845,11 +861,15 @@ impl Handler {
         };
         if let Some(gzip) = gzip {
             // Refuse to transmit anything publish_pack did not verify as v2.
-            if signed_pack::decode_pack_bytes(&gzip)
+            #[cfg(test)]
+            let verification_started = std::time::Instant::now();
+            let invalid = signed_pack::decode_pack_bytes(&gzip)
                 .ok()
                 .and_then(|json| signed_pack::verify_pack_json(&json).ok())
-                .is_none()
-            {
+                .is_none();
+            #[cfg(test)]
+            pull_profile::record(|stages| stages.sender_verify = verification_started.elapsed());
+            if invalid {
                 let reject = protocol::encode_reject("only kimetsu_pack 2 is accepted on the bus")
                     .map_err(|_| ServeClass::Done)?;
                 protocol::write_frame(send, protocol::FRAME_REJECT, &reject)
@@ -973,6 +993,10 @@ fn persist_roster(path: &Path, document: &str) -> Result<(), String> {
     std::fs::rename(&temporary, path).map_err(|err| format!("roster rename: {err}"))?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "pull_profile.rs"]
+mod pull_profile;
 
 #[cfg(test)]
 mod tests {

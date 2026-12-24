@@ -1157,6 +1157,71 @@ fn link_memory_into_graph(conn: &Connection, memory_id: &str) {
     let _ = crate::projector::add_memory_edges(conn, &tuples);
 }
 
+pub(crate) struct PackWriter {
+    _lock: ProjectLock,
+    paths: ProjectPaths,
+    config: ProjectConfig,
+    pub(crate) conn: Connection,
+}
+
+impl PackWriter {
+    pub(crate) fn open(start: &Path) -> KimetsuResult<Self> {
+        let (paths, config, conn) = load_project(start)?;
+        let _lock = ProjectLock::acquire(&paths, "brain pack import", None)?;
+        Ok(Self {
+            _lock,
+            paths,
+            config,
+            conn,
+        })
+    }
+
+    pub(crate) fn add(
+        &self,
+        scope: MemoryScope,
+        kind: MemoryKind,
+        text: &str,
+    ) -> KimetsuResult<String> {
+        let redaction = redact::redact_secrets(text);
+        if redaction.was_redacted() {
+            eprintln!("kimetsu-brain: {}", redaction.summary());
+        }
+        add_memory_inner(
+            &self.conn,
+            &self.paths,
+            &self.config,
+            scope,
+            kind,
+            &redaction.text,
+            None,
+            None,
+            None,
+            embeddings::open_embedder_for(self.config.embedder.enabled),
+        )
+    }
+
+    pub(crate) fn propose(
+        &self,
+        scope: MemoryScope,
+        kind: MemoryKind,
+        text: &str,
+        confidence: f32,
+        rationale: &str,
+    ) -> KimetsuResult<String> {
+        propose_memory_inner(
+            (&self.paths, &self.config, &self.conn),
+            RunId::new(),
+            scope,
+            kind,
+            text,
+            confidence,
+            rationale,
+            None,
+            None,
+        )
+    }
+}
+
 /// Add many memories in one process: the project is opened and the embedder
 /// is initialized ONCE, then every entry is processed by [`add_memory_inner`].
 ///
@@ -1300,6 +1365,34 @@ pub fn propose_memory_with_validity(
     valid_from: Option<&str>,
     valid_to: Option<&str>,
 ) -> KimetsuResult<String> {
+    let (paths, config, conn) = load_project(start)?;
+    let run_id = RunId::new();
+    let _lock = ProjectLock::acquire(&paths, "memory propose", Some(run_id))?;
+    propose_memory_inner(
+        (&paths, &config, &conn),
+        run_id,
+        scope,
+        kind,
+        text,
+        confidence,
+        rationale,
+        valid_from,
+        valid_to,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propose_memory_inner(
+    (paths, config, conn): (&ProjectPaths, &ProjectConfig, &Connection),
+    run_id: RunId,
+    scope: MemoryScope,
+    kind: MemoryKind,
+    text: &str,
+    confidence: f32,
+    rationale: &str,
+    valid_from: Option<&str>,
+    valid_to: Option<&str>,
+) -> KimetsuResult<String> {
     let redaction = redact::redact_secrets(text);
     if redaction.was_redacted() {
         eprintln!("kimetsu-brain: {}", redaction.summary());
@@ -1310,12 +1403,9 @@ pub fn propose_memory_with_validity(
         eprintln!("kimetsu-brain: {}", rationale_redaction.summary());
     }
     let rationale = rationale_redaction.text.as_str();
-    let (paths, config, conn) = load_project(start)?;
-    let run_id = RunId::new();
-    let _lock = ProjectLock::acquire(&paths, "memory propose", Some(run_id))?;
     let proposal_id = Ulid::new().to_string();
 
-    let started = admin_started_event(&paths, &config, run_id, "memory propose")?;
+    let started = admin_started_event(paths, config, run_id, "memory propose")?;
 
     let proposed = Event::new(
         run_id,
@@ -1335,7 +1425,7 @@ pub fn propose_memory_with_validity(
 
     let finished = admin_finished_event(run_id);
 
-    projector::apply_events(&conn, &[started, proposed, finished])?;
+    projector::apply_events(conn, &[started, proposed, finished])?;
     Ok(proposal_id)
 }
 

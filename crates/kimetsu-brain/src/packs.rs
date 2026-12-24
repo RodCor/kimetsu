@@ -9,7 +9,9 @@ use kimetsu_core::ids::RunId;
 use kimetsu_core::memory::{MemoryKind, MemoryScope, mount_stored_scopes};
 use rusqlite::params;
 
-use crate::project::{add_memory, invalidate_memory, load_project, load_project_readonly};
+use crate::project::{
+    PackWriter, add_memory, invalidate_memory, load_project, load_project_readonly,
+};
 
 // ── Q5: portable memory export / import ──────────────────────────────────────
 
@@ -416,25 +418,50 @@ pub fn import_memories(
     entries: &[MemoryExport],
     scope_override: Option<MemoryScope>,
 ) -> KimetsuResult<ImportSummary> {
+    let writer = open_pack_writer(start, entries, scope_override, false);
+    import_memories_with_writer(start, entries, scope_override, writer.as_ref())
+}
+
+fn open_pack_writer(
+    start: &Path,
+    entries: &[MemoryExport],
+    scope_override: Option<MemoryScope>,
+    quarantine: bool,
+) -> Option<PackWriter> {
+    // GlobalUser writes can route to a separate brain. Keep their existing
+    // per-record routing, including the fallback to the project brain.
+    let project_only = quarantine
+        || scope_override.map_or_else(
+            || {
+                !entries
+                    .iter()
+                    .any(|entry| entry.scope.parse() == Ok(MemoryScope::GlobalUser))
+            },
+            |scope| scope != MemoryScope::GlobalUser,
+        );
+    if entries.is_empty() || !project_only {
+        return None;
+    }
+    // If setup fails, keep the old per-record error/retry behavior.
+    PackWriter::open(start).ok()
+}
+
+fn import_memories_with_writer(
+    start: &Path,
+    entries: &[MemoryExport],
+    scope_override: Option<MemoryScope>,
+    writer: Option<&PackWriter>,
+) -> KimetsuResult<ImportSummary> {
     let mut summary = ImportSummary::default();
 
-    // Snapshot all active memory IDs before we start importing.  Any ID
-    // returned by add_memory that is already in this set is a dedup.
-    let pre_existing_ids: std::collections::HashSet<String> = {
-        // Open a read-only connection just for the snapshot; avoid holding it
-        // across the write calls (each add_memory opens its own connection).
-        match load_project_readonly(start) {
-            Ok((_paths, _config, conn)) => {
-                let mut stmt = conn
-                    .prepare("SELECT memory_id FROM memories WHERE invalidated_at IS NULL")
-                    .unwrap_or_else(|_| conn.prepare("SELECT memory_id FROM memories").unwrap());
-                stmt.query_map([], |row| row.get::<_, String>(0))
-                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                    .unwrap_or_default()
-            }
-            Err(_) => std::collections::HashSet::new(),
-        }
-    };
+    let pre_existing_ids = pack_snapshot(start, writer, |conn| {
+        let mut stmt = conn
+            .prepare("SELECT memory_id FROM memories WHERE invalidated_at IS NULL")
+            .unwrap_or_else(|_| conn.prepare("SELECT memory_id FROM memories").unwrap());
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    });
 
     // Also track IDs minted during THIS batch so we can detect within-batch
     // duplicates (e.g. two identical entries in the import file).
@@ -471,7 +498,11 @@ pub fn import_memories(
             }
         };
 
-        match add_memory(start, scope, kind, &entry.text) {
+        let added = match writer {
+            Some(writer) => writer.add(scope, kind, &entry.text),
+            None => add_memory(start, scope, kind, &entry.text),
+        };
+        match added {
             Ok(id) => {
                 // Dedup if the ID was present before this import started OR
                 // was already seen in this batch (within-batch duplicates).
@@ -521,18 +552,39 @@ pub fn quarantine_memories(
     scope_override: Option<MemoryScope>,
     pack: Option<&PackRef>,
 ) -> KimetsuResult<ImportSummary> {
-    let mut summary = ImportSummary::default();
+    let writer = open_pack_writer(start, entries, scope_override, true);
+    quarantine_memories_with_writer(start, entries, scope_override, pack, writer.as_ref())
+}
 
-    let existing: std::collections::HashSet<String> = match load_project_readonly(start) {
-        Ok((_paths, _config, conn)) => conn
-            .prepare("SELECT normalized_text FROM memories WHERE invalidated_at IS NULL")
+fn pack_snapshot(
+    start: &Path,
+    writer: Option<&PackWriter>,
+    read: impl FnOnce(&rusqlite::Connection) -> std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    match writer {
+        Some(writer) => read(&writer.conn),
+        None => load_project_readonly(start)
+            .map(|(_, _, conn)| read(&conn))
+            .unwrap_or_default(),
+    }
+}
+
+fn quarantine_memories_with_writer(
+    start: &Path,
+    entries: &[MemoryExport],
+    scope_override: Option<MemoryScope>,
+    pack: Option<&PackRef>,
+    writer: Option<&PackWriter>,
+) -> KimetsuResult<ImportSummary> {
+    let mut summary = ImportSummary::default();
+    let existing = pack_snapshot(start, writer, |conn| {
+        conn.prepare("SELECT normalized_text FROM memories WHERE invalidated_at IS NULL")
             .and_then(|mut stmt| {
                 stmt.query_map([], |row| row.get::<_, String>(0))
                     .map(|rows| rows.filter_map(|r| r.ok()).collect())
             })
-            .unwrap_or_default(),
-        Err(_) => std::collections::HashSet::new(),
-    };
+            .unwrap_or_default()
+    });
 
     let origin = match pack {
         Some(p) => format!(
@@ -586,14 +638,18 @@ pub fn quarantine_memories(
         // Confidence is the pack author's claim about their own content, which
         // is exactly what quarantine declines to take at face value. It is
         // carried through so the reviewer sees what was asserted.
-        match crate::project::propose_memory(
-            start,
-            scope,
-            kind,
-            &entry.text,
-            entry.confidence,
-            &rationale,
-        ) {
+        let proposed = match writer {
+            Some(writer) => writer.propose(scope, kind, &entry.text, entry.confidence, &rationale),
+            None => crate::project::propose_memory(
+                start,
+                scope,
+                kind,
+                &entry.text,
+                entry.confidence,
+                &rationale,
+            ),
+        };
+        match proposed {
             Ok(_) => summary.quarantined += 1,
             Err(e) => {
                 eprintln!("kimetsu-brain import: failed to quarantine memory: {e}");
@@ -620,6 +676,26 @@ pub fn import_pack(
     replace: bool,
     pack: Option<&PackRef>,
     quarantine: bool,
+) -> KimetsuResult<ImportSummary> {
+    import_pack_with_writer(
+        start,
+        entries,
+        scope_override,
+        replace,
+        pack,
+        quarantine,
+        None,
+    )
+}
+
+pub(crate) fn import_pack_with_writer(
+    start: &Path,
+    entries: &[MemoryExport],
+    scope_override: Option<MemoryScope>,
+    replace: bool,
+    pack: Option<&PackRef>,
+    quarantine: bool,
+    writer: Option<&PackWriter>,
 ) -> KimetsuResult<ImportSummary> {
     if replace && quarantine {
         return Err("replace and quarantine cannot be combined".into());
@@ -678,10 +754,16 @@ pub fn import_pack(
             "pack_version": p.version,
         }))
     });
-    let mut summary = if quarantine {
-        quarantine_memories(start, &scrubbed, scope_override, pack)?
+    let owned_writer = if writer.is_none() {
+        open_pack_writer(start, &scrubbed, scope_override, quarantine)
     } else {
-        import_memories(start, &scrubbed, scope_override)?
+        None
+    };
+    let writer = writer.or(owned_writer.as_ref());
+    let mut summary = if quarantine {
+        quarantine_memories_with_writer(start, &scrubbed, scope_override, pack, writer)?
+    } else {
+        import_memories_with_writer(start, &scrubbed, scope_override, writer)?
     };
     summary.superseded = superseded;
     Ok(summary)

@@ -310,21 +310,36 @@ pub fn import_signed_pack(
     if replace && quarantine {
         return Err("replace and quarantine cannot be combined".into());
     }
-    let mut summary = packs::import_pack(
+    let scope = scope_for(destination);
+    let writer = if !replace
+        && (quarantine || scope != MemoryScope::GlobalUser)
+        && (!verified.memories.is_empty() || (!quarantine && !verified.supersedes.is_empty()))
+    {
+        project::PackWriter::open(start).ok()
+    } else {
+        None
+    };
+    let mut summary = packs::import_pack_with_writer(
         start,
         &verified.memories,
-        Some(scope_for(destination)),
+        Some(scope),
         replace,
         Some(&PackRef {
             name: verified.name.clone(),
             version: verified.version.clone(),
         }),
         quarantine,
+        writer.as_ref(),
     )?;
     // Replace already retires the mount by invalidation. Quarantine must not
     // retire a local row on a signer the operator has not trusted.
     if !replace && !quarantine {
-        let applied = crate::federated::apply_links(start, destination, &verified.supersedes)?;
+        let applied = crate::federated::apply_links(
+            start,
+            destination,
+            &verified.supersedes,
+            writer.as_ref().map(|writer| &writer.conn),
+        )?;
         summary.superseded += applied.superseded;
         summary.conflicts = applied.conflicts;
     }
@@ -1094,6 +1109,102 @@ mod tests {
             std::fs::remove_dir_all(&left).ok();
             std::fs::remove_dir_all(&right).ok();
         });
+    }
+
+    #[test]
+    fn mixed_signed_pack_preserves_import_counts() {
+        let root = tempfile::tempdir().unwrap();
+        git_init_boundary(root.path());
+        project::init_project_at_root(root.path(), true).unwrap();
+        let grants = operator_repo();
+        let level = MountLevel::Repo;
+        let fact = |text: &str| MemoryExport {
+            text: text.into(),
+            scope: "repo".into(),
+            kind: "fact".into(),
+            confidence: 0.9,
+            created_at: None,
+        };
+        let signer = signed_pack::PackSigner::generate().unwrap();
+        let mut trust = TrustStore::empty();
+        trust.allow(&signer.public_key_hex(), &[level]).unwrap();
+        let predecessor = "Use the old parking lot";
+        let successor = "Use the north parking lot";
+        project::add_memory(
+            root.path(),
+            MemoryScope::Repo,
+            MemoryKind::Fact,
+            predecessor,
+        )
+        .unwrap();
+        let link = signed_pack::SupersedeLink {
+            predecessor: predecessor.into(),
+            predecessor_kind: "fact".into(),
+            successor: successor.into(),
+            successor_kind: "fact".into(),
+            mount: "repo".into(),
+            hlc: kimetsu_core::clock::now().to_canonical(),
+        };
+        let parking = [fact(predecessor), fact(successor), fact(successor)];
+        let json = signer
+            .seal_with_supersedes(
+                &pack_manifest(),
+                &["repo".into()],
+                &parking,
+                &[link.clone()],
+            )
+            .unwrap();
+        let trusted = import_signed_pack(
+            root.path(),
+            &grants,
+            json.as_bytes(),
+            level,
+            false,
+            false,
+            &trust,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                trusted.imported,
+                trusted.deduped,
+                trusted.quarantined,
+                trusted.superseded,
+                trusted.conflicts
+            ),
+            (1, 2, 0, 1, 0)
+        );
+
+        let unknown = signed_pack::PackSigner::generate().unwrap();
+        let elsewhere = [
+            fact(successor),
+            fact("Use the east parking lot"),
+            fact("Use the east parking lot"),
+        ];
+        let json = unknown
+            .seal_with_supersedes(&pack_manifest(), &["repo".into()], &elsewhere, &[link])
+            .unwrap();
+        let untrusted = import_signed_pack(
+            root.path(),
+            &grants,
+            json.as_bytes(),
+            level,
+            false,
+            false,
+            &trust,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                untrusted.imported,
+                untrusted.deduped,
+                untrusted.quarantined,
+                untrusted.superseded,
+                untrusted.conflicts
+            ),
+            (0, 2, 1, 0, 0)
+        );
+        assert_eq!(superseded_events(root.path()), 1);
     }
 
     #[test]

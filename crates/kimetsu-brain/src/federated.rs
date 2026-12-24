@@ -97,6 +97,7 @@ pub(crate) fn apply_links(
     start: &Path,
     destination: MountLevel,
     links: &[SupersedeLink],
+    conn: Option<&Connection>,
 ) -> KimetsuResult<ApplyCounts> {
     if links.is_empty() {
         return Ok(ApplyCounts {
@@ -106,11 +107,19 @@ pub(crate) fn apply_links(
     }
     let mut ordered = links.to_vec();
     ordered.sort_by(|left, right| left.hlc.cmp(&right.hlc));
-    let (paths, _config, conn) = load_project(start)?;
-    let _lock = ProjectLock::acquire(&paths, "federated supersede", None)?;
+    let owned;
+    let _lock;
+    let conn = if let Some(conn) = conn {
+        conn
+    } else {
+        let (paths, _, conn) = load_project(start)?;
+        _lock = ProjectLock::acquire(&paths, "federated supersede", None)?;
+        owned = conn;
+        &owned
+    };
     let mut superseded = 0usize;
     let mut conflicts = 0usize;
-    projector::with_write_txn(&conn, |conn| {
+    projector::with_write_txn(conn, |conn| {
         let mut known: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for link in &ordered {
             if let Some(parsed) = Hlc::parse(&link.hlc) {
