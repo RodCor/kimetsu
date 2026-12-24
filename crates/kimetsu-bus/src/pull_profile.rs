@@ -67,7 +67,13 @@ fn profile_signed_loopback_pull() {
             .build()
             .unwrap()
             .block_on(async {
-                for facts in [10, 100, 1_000, 5_000] {
+                let sizes: &[usize] =
+                    if std::env::var_os("KIMETSU_PULL_PROFILE_LARGE_ONLY").is_some() {
+                        &[1_000, 5_000]
+                    } else {
+                        &[10, 100, 1_000, 5_000]
+                    };
+                for &facts in sizes {
                     profile_size(facts).await;
                 }
             });

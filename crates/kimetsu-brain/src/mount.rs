@@ -315,7 +315,7 @@ pub fn import_signed_pack(
         && (quarantine || scope != MemoryScope::GlobalUser)
         && (!verified.memories.is_empty() || (!quarantine && !verified.supersedes.is_empty()))
     {
-        project::PackWriter::open(start).ok()
+        Some(project::PackWriter::open(start)?)
     } else {
         None
     };
@@ -338,7 +338,7 @@ pub fn import_signed_pack(
             start,
             destination,
             &verified.supersedes,
-            writer.as_ref().map(|writer| &writer.conn),
+            writer.as_ref(),
         )?;
         summary.superseded += applied.superseded;
         summary.conflicts = applied.conflicts;
@@ -1109,6 +1109,95 @@ mod tests {
             std::fs::remove_dir_all(&left).ok();
             std::fs::remove_dir_all(&right).ok();
         });
+    }
+
+    #[test]
+    fn concurrent_signed_pack_imports_count_overlapping_records_once() {
+        let root = tempfile::tempdir().unwrap();
+        git_init_boundary(root.path());
+        project::init_project_at_root(root.path(), true).unwrap();
+        let grants = operator_repo();
+        let level = MountLevel::Repo;
+        let signer = signed_pack::PackSigner::generate().unwrap();
+        let mut trust = TrustStore::empty();
+        trust.allow(&signer.public_key_hex(), &[level]).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let summaries = std::thread::scope(|scope| {
+            let import = |name| {
+                let entries: Vec<_> = (0..131)
+                    .map(|i| MemoryExport {
+                        text: if i == 0 {
+                            "Both packs share this fact".into()
+                        } else {
+                            format!("{name} station {i} has an active beacon")
+                        },
+                        scope: "repo".into(),
+                        kind: "fact".into(),
+                        confidence: 0.9,
+                        created_at: None,
+                    })
+                    .collect();
+                let json = signer
+                    .seal_json(&pack_manifest(), &["repo".into()], &entries)
+                    .unwrap();
+                barrier.wait();
+                import_signed_pack(
+                    root.path(),
+                    &grants,
+                    json.as_bytes(),
+                    level,
+                    false,
+                    false,
+                    &trust,
+                )
+                .unwrap()
+            };
+            let left = scope.spawn(move || import("North"));
+            let right = scope.spawn(move || import("South"));
+            [left.join().unwrap(), right.join().unwrap()]
+        });
+        for summary in &summaries {
+            assert_eq!(summary.imported + summary.deduped, 131);
+            assert_eq!((summary.quarantined, summary.superseded), (0, 0));
+        }
+        assert_eq!(summaries.iter().map(|s| s.imported).sum::<usize>(), 261);
+        assert_eq!(summaries.iter().map(|s| s.deduped).sum::<usize>(), 1);
+        let (_, _, conn) = project::load_project_readonly(root.path()).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE scope = 'repo' AND invalidated_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 261);
+    }
+
+    #[test]
+    fn pack_import_reports_write_failure_and_still_attempts_later_entries() {
+        let root = tempfile::tempdir().unwrap();
+        git_init_boundary(root.path());
+        project::init_project_at_root(root.path(), true).unwrap();
+        let (_, _, conn) = project::load_project(root.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_fixture_memory BEFORE INSERT ON memories
+            WHEN NEW.text = 'Rejected row' BEGIN SELECT RAISE(ABORT, 'fixture write failed'); END;",
+        )
+        .unwrap();
+        let entries = ["Rejected row", "Later row"].map(|text| MemoryExport {
+            text: text.into(),
+            scope: "repo".into(),
+            kind: "fact".into(),
+            confidence: 0.9,
+            created_at: None,
+        });
+        let err =
+            packs::import_memories(root.path(), &entries, Some(MemoryScope::Repo)).unwrap_err();
+        assert!(err.to_string().contains("fixture write failed"), "{err}");
+        let text: String = conn
+            .query_row("SELECT text FROM memories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(text, "Later row");
     }
 
     #[test]

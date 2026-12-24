@@ -906,6 +906,7 @@ pub fn add_memory_for_lane(
     add_memory_inner(
         &conn, &paths, &config, scope, kind, text, valid_from, valid_to, session_id, embedder,
     )
+    .map(|(id, _)| id)
 }
 
 /// Per-entry core shared by [`add_memory`] and [`add_memories_batch`].
@@ -928,7 +929,7 @@ fn add_memory_inner(
     valid_to: Option<&str>,
     session_id: Option<&str>,
     embedder: &dyn embeddings::Embedder,
-) -> KimetsuResult<String> {
+) -> KimetsuResult<(String, bool)> {
     let run_id = RunId::new();
     let memory_id = Ulid::new().to_string();
     let normalized = normalize_memory_text(text);
@@ -939,7 +940,7 @@ fn add_memory_inner(
     // row's stored scope is left as it is.
     let existing = duplicate_on_mount(conn, scope, &kind, &normalized)?;
     if let Some(existing_id) = existing {
-        return Ok(existing_id);
+        return Ok((existing_id, false));
     }
 
     // Flagship 2 / Story 2.1: compute kind-weight portion of initial
@@ -1137,7 +1138,7 @@ fn add_memory_inner(
     // what makes graph-lite worth defaulting to.
     link_memory_into_graph(conn, &memory_id);
 
-    Ok(memory_id)
+    Ok((memory_id, true))
 }
 
 /// Emit `relates_to` edges between `memory_id` and the active memories it
@@ -1158,7 +1159,6 @@ fn link_memory_into_graph(conn: &Connection, memory_id: &str) {
 }
 
 pub(crate) struct PackWriter {
-    _lock: ProjectLock,
     paths: ProjectPaths,
     config: ProjectConfig,
     pub(crate) conn: Connection,
@@ -1167,13 +1167,15 @@ pub(crate) struct PackWriter {
 impl PackWriter {
     pub(crate) fn open(start: &Path) -> KimetsuResult<Self> {
         let (paths, config, conn) = load_project(start)?;
-        let _lock = ProjectLock::acquire(&paths, "brain pack import", None)?;
         Ok(Self {
-            _lock,
             paths,
             config,
             conn,
         })
+    }
+
+    pub(crate) fn lock(&self) -> KimetsuResult<ProjectLock> {
+        ProjectLock::acquire(&self.paths, "brain pack import", None)
     }
 
     pub(crate) fn add(
@@ -1181,7 +1183,7 @@ impl PackWriter {
         scope: MemoryScope,
         kind: MemoryKind,
         text: &str,
-    ) -> KimetsuResult<String> {
+    ) -> KimetsuResult<(String, bool)> {
         let redaction = redact::redact_secrets(text);
         if redaction.was_redacted() {
             eprintln!("kimetsu-brain: {}", redaction.summary());
@@ -1321,7 +1323,7 @@ pub fn add_memories_batch(
             .as_ref()
             .expect("project must be open when non-GlobalUser entries are present");
 
-        let id = add_memory_inner(
+        let (id, _) = add_memory_inner(
             conn,
             paths,
             config,

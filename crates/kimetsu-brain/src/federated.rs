@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::lock::ProjectLock;
 use crate::packs::{self, MemoryExport, ScrubReport};
-use crate::project::load_project;
+use crate::project::{PackWriter, load_project};
 use crate::projector;
 use crate::signed_pack::SupersedeLink;
 
@@ -97,7 +97,7 @@ pub(crate) fn apply_links(
     start: &Path,
     destination: MountLevel,
     links: &[SupersedeLink],
-    conn: Option<&Connection>,
+    writer: Option<&PackWriter>,
 ) -> KimetsuResult<ApplyCounts> {
     if links.is_empty() {
         return Ok(ApplyCounts {
@@ -109,8 +109,9 @@ pub(crate) fn apply_links(
     ordered.sort_by(|left, right| left.hlc.cmp(&right.hlc));
     let owned;
     let _lock;
-    let conn = if let Some(conn) = conn {
-        conn
+    let conn = if let Some(writer) = writer {
+        _lock = writer.lock()?;
+        &writer.conn
     } else {
         let (paths, _, conn) = load_project(start)?;
         _lock = ProjectLock::acquire(&paths, "federated supersede", None)?;

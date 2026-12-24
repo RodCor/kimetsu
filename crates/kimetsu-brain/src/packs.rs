@@ -3,12 +3,14 @@
 //! public API is unchanged — everything here is re-exported by [`crate::project`].
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use kimetsu_core::KimetsuResult;
 use kimetsu_core::ids::RunId;
 use kimetsu_core::memory::{MemoryKind, MemoryScope, mount_stored_scopes};
 use rusqlite::params;
 
+use crate::lock::ProjectLock;
 use crate::project::{
     PackWriter, add_memory, invalidate_memory, load_project, load_project_readonly,
 };
@@ -418,7 +420,7 @@ pub fn import_memories(
     entries: &[MemoryExport],
     scope_override: Option<MemoryScope>,
 ) -> KimetsuResult<ImportSummary> {
-    let writer = open_pack_writer(start, entries, scope_override, false);
+    let writer = open_pack_writer(start, entries, scope_override, false)?;
     import_memories_with_writer(start, entries, scope_override, writer.as_ref())
 }
 
@@ -427,7 +429,7 @@ fn open_pack_writer(
     entries: &[MemoryExport],
     scope_override: Option<MemoryScope>,
     quarantine: bool,
-) -> Option<PackWriter> {
+) -> KimetsuResult<Option<PackWriter>> {
     // GlobalUser writes can route to a separate brain. Keep their existing
     // per-record routing, including the fallback to the project brain.
     let project_only = quarantine
@@ -440,10 +442,33 @@ fn open_pack_writer(
             |scope| scope != MemoryScope::GlobalUser,
         );
     if entries.is_empty() || !project_only {
-        return None;
+        return Ok(None);
     }
-    // If setup fails, keep the old per-record error/retry behavior.
-    PackWriter::open(start).ok()
+    PackWriter::open(start).map(Some)
+}
+
+#[derive(Default)]
+struct PackChunk {
+    held: Option<(ProjectLock, Instant)>,
+    records: usize,
+}
+
+impl PackChunk {
+    fn before_write(&mut self, writer: &PackWriter) -> KimetsuResult<()> {
+        if self.held.as_ref().is_some_and(|(_, since)| {
+            self.records >= 64 || since.elapsed() >= Duration::from_millis(250)
+        }) {
+            self.held.take();
+            // Leave an acquisition window for competing writers.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if self.held.is_none() {
+            self.held = Some((writer.lock()?, Instant::now()));
+            self.records = 0;
+        }
+        self.records += 1;
+        Ok(())
+    }
 }
 
 fn import_memories_with_writer(
@@ -454,18 +479,24 @@ fn import_memories_with_writer(
 ) -> KimetsuResult<ImportSummary> {
     let mut summary = ImportSummary::default();
 
-    let pre_existing_ids = pack_snapshot(start, writer, |conn| {
-        let mut stmt = conn
-            .prepare("SELECT memory_id FROM memories WHERE invalidated_at IS NULL")
-            .unwrap_or_else(|_| conn.prepare("SELECT memory_id FROM memories").unwrap());
-        stmt.query_map([], |row| row.get::<_, String>(0))
-            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-            .unwrap_or_default()
-    });
+    let pre_existing_ids = if writer.is_some() {
+        Default::default()
+    } else {
+        pack_snapshot(start, None, |conn| {
+            let mut stmt = conn
+                .prepare("SELECT memory_id FROM memories WHERE invalidated_at IS NULL")
+                .unwrap_or_else(|_| conn.prepare("SELECT memory_id FROM memories").unwrap());
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                .unwrap_or_default()
+        })
+    };
 
     // Also track IDs minted during THIS batch so we can detect within-batch
     // duplicates (e.g. two identical entries in the import file).
     let mut this_batch_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut chunk = PackChunk::default();
+    let mut failure = None;
 
     for entry in entries {
         // Resolve scope: prefer override, then parse from the entry.
@@ -499,27 +530,26 @@ fn import_memories_with_writer(
         };
 
         let added = match writer {
-            Some(writer) => writer.add(scope, kind, &entry.text),
-            None => add_memory(start, scope, kind, &entry.text),
+            Some(writer) => {
+                chunk.before_write(writer)?;
+                writer
+                    .add(scope, kind, &entry.text)
+                    .map(|(_, inserted)| inserted)
+            }
+            None => add_memory(start, scope, kind, &entry.text)
+                .map(|id| !pre_existing_ids.contains(&id) && this_batch_ids.insert(id)),
         };
         match added {
-            Ok(id) => {
-                // Dedup if the ID was present before this import started OR
-                // was already seen in this batch (within-batch duplicates).
-                if pre_existing_ids.contains(&id) || !this_batch_ids.insert(id) {
-                    summary.deduped += 1;
-                } else {
-                    summary.imported += 1;
-                }
-            }
+            Ok(true) => summary.imported += 1,
+            Ok(false) => summary.deduped += 1,
             Err(e) => {
                 eprintln!("kimetsu-brain import: failed to add memory: {e}");
-                summary.deduped += 1;
+                failure.get_or_insert(e);
             }
         }
     }
 
-    Ok(summary)
+    failure.map_or(Ok(summary), Err)
 }
 
 /// v2.6: route a pack's entries into the review queue instead of the brain.
@@ -552,7 +582,7 @@ pub fn quarantine_memories(
     scope_override: Option<MemoryScope>,
     pack: Option<&PackRef>,
 ) -> KimetsuResult<ImportSummary> {
-    let writer = open_pack_writer(start, entries, scope_override, true);
+    let writer = open_pack_writer(start, entries, scope_override, true)?;
     quarantine_memories_with_writer(start, entries, scope_override, pack, writer.as_ref())
 }
 
@@ -602,6 +632,8 @@ fn quarantine_memories_with_writer(
     );
 
     let mut seen_in_batch = std::collections::HashSet::new();
+    let mut chunk = PackChunk::default();
+    let mut failure = None;
     for entry in entries {
         let scope = match scope_override {
             Some(ov) => ov,
@@ -639,7 +671,10 @@ fn quarantine_memories_with_writer(
         // is exactly what quarantine declines to take at face value. It is
         // carried through so the reviewer sees what was asserted.
         let proposed = match writer {
-            Some(writer) => writer.propose(scope, kind, &entry.text, entry.confidence, &rationale),
+            Some(writer) => {
+                chunk.before_write(writer)?;
+                writer.propose(scope, kind, &entry.text, entry.confidence, &rationale)
+            }
             None => crate::project::propose_memory(
                 start,
                 scope,
@@ -653,11 +688,11 @@ fn quarantine_memories_with_writer(
             Ok(_) => summary.quarantined += 1,
             Err(e) => {
                 eprintln!("kimetsu-brain import: failed to quarantine memory: {e}");
-                summary.deduped += 1;
+                failure.get_or_insert(e);
             }
         }
     }
-    Ok(summary)
+    failure.map_or(Ok(summary), Err)
 }
 
 /// v2.6 #4: install a pack's memories. `merge` adds additively (dedup against
@@ -755,7 +790,7 @@ pub(crate) fn import_pack_with_writer(
         }))
     });
     let owned_writer = if writer.is_none() {
-        open_pack_writer(start, &scrubbed, scope_override, quarantine)
+        open_pack_writer(start, &scrubbed, scope_override, quarantine)?
     } else {
         None
     };
