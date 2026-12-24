@@ -2825,6 +2825,11 @@ pub(crate) fn fts_query(query: &str) -> Option<String> {
 /// Number of OR terms in a memory FTS MATCH expression.
 const FTS_MAX_TERMS: usize = 12;
 
+/// OR terms kept for a long query. Many words in a task prompt's preamble
+/// tie on IDF with its topical words, so 12 slots can go entirely to the
+/// preamble; BM25 still ranks memories matching more rare terms first.
+const FTS_LONG_QUERY_TERMS: usize = 32;
+
 fn fts_or_terms(tokens: impl Iterator<Item = String>) -> String {
     tokens
         .map(|token| format!("{token}*"))
@@ -2852,7 +2857,7 @@ fn memory_fts_query(conn: &Connection, query: &str) -> KimetsuResult<Option<Stri
         return Ok(fts_query(query));
     }
     ranked.sort_by(|&a, &b| weight(b).total_cmp(&weight(a)).then(a.cmp(&b)));
-    ranked.truncate(FTS_MAX_TERMS);
+    ranked.truncate(FTS_LONG_QUERY_TERMS);
     ranked.sort_unstable();
     Ok(Some(fts_or_terms(
         ranked.into_iter().map(|i| content[i].clone()),
