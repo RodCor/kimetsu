@@ -2846,7 +2846,7 @@ fn memory_fts_query(conn: &Connection, query: &str) -> KimetsuResult<Option<Stri
     }
     let idf = live_token_idf(conn, &content)?;
     let weight = |i: usize| idf.get(&content[i]).copied().unwrap_or(0.0);
-    // Zero-IDF tokens are absent from, or present in every, live memory: no signal.
+    // Zero-IDF tokens are absent from every live memory: no signal.
     let mut ranked: Vec<usize> = (0..content.len()).filter(|&i| weight(i) > 0.0).collect();
     if ranked.is_empty() {
         return Ok(fts_query(query));
@@ -2862,7 +2862,7 @@ fn memory_fts_query(conn: &Connection, query: &str) -> KimetsuResult<Option<Stri
 /// IDF over the memories `memory_fts_candidates` can return (not invalidated,
 /// not superseded, inside their validity window), so FTS term selection never
 /// spends a slot on a word only expired or superseded memories contain.
-/// Tokens in no live memory, or in every one, get 0.
+/// Tokens in no live memory get 0.
 fn live_token_idf(conn: &Connection, tokens: &[String]) -> KimetsuResult<HashMap<String, f32>> {
     const LIVE: &str = "m.invalidated_at IS NULL
           AND m.superseded_by IS NULL
@@ -2887,10 +2887,12 @@ fn live_token_idf(conn: &Connection, tokens: &[String]) -> KimetsuResult<HashMap
         }
         let pattern = format!("text : \"{}\"*", token.replace('"', "\"\""));
         let df: i64 = stmt.query_row(params![pattern], |r| r.get(0))?;
+        // A token every live memory contains still matches; it ranks last
+        // instead of being dropped.
         let weight = if df == 0 {
             0.0
         } else {
-            (((n + 1) as f32) / ((df + 1) as f32)).ln().max(0.0)
+            (((n + 1) as f32) / ((df + 1) as f32)).ln().max(0.0) + f32::EPSILON
         };
         idf.insert(token.clone(), weight);
     }
@@ -5049,6 +5051,20 @@ mod tests {
         assert!(
             !fts.contains("zanzibar"),
             "expired-only words carry no signal: {fts}"
+        );
+        conn.execute(
+            "UPDATE memories SET valid_to = '2020-01-01T00:00:00Z' WHERE memory_id != 'm_expired'",
+            [],
+        )
+        .expect("expire the rest");
+        insert("m_live_a", "Ocelot handbook topical guidance");
+        insert("m_live_b", "Ocelot handbook rotation note");
+        let fts = memory_fts_query(&conn, &format!("{query} ocelot rotation"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            fts.contains("ocelot*") && fts.contains("rotation*"),
+            "a word in every live memory still matches: {fts}"
         );
         assert_eq!(
             memory_fts_query(&conn, "public docstring example").unwrap(),
