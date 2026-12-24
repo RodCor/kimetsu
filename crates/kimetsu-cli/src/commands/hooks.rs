@@ -492,23 +492,6 @@ fn strip_social_prefix(prompt: &str) -> &str {
     }
 }
 
-#[cfg(test)]
-mod social_prefix_tests {
-    #[test]
-    fn social_prefix_preserves_qualified_identifiers() {
-        for prompt in [
-            "hello::world",
-            "hello:: world",
-            "hello_world",
-            "hi.rs",
-            "hi/path",
-            "hi/ path",
-        ] {
-            assert_eq!(super::strip_social_prefix(prompt), prompt);
-        }
-    }
-}
-
 /// Recognize whole social utterances, never greetings embedded in a request.
 /// Unknown words keep the ordinary retrieval path, including brief task cues
 /// such as "continue" and technical identifiers that happen to start with "hi".
@@ -1499,4 +1482,21 @@ pub(crate) fn print_tool_use_context(
     });
     println!("{}", serde_json::to_string(&output)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod social_prefix_tests {
+    #[test]
+    fn social_prefix_preserves_qualified_identifiers() {
+        for prompt in [
+            "hello::world",
+            "hello:: world",
+            "hello_world",
+            "hi.rs",
+            "hi/path",
+            "hi/ path",
+        ] {
+            assert_eq!(super::strip_social_prefix(prompt), prompt);
+        }
+    }
 }
