@@ -678,7 +678,7 @@ async fn share(
     let mut contents = export_repo(&conn)?;
     let announcement = publish_repo(&online, &manifest, &contents)?;
     let dial = dial_socket(&online.endpoint)?;
-    let info = ShareInfo {
+    let mut info = ShareInfo {
         endpoint_id: online.endpoint.id().to_string(),
         dial: dial.to_string(),
         peer: format!("{}@{dial}", online.endpoint.id()),
@@ -696,6 +696,7 @@ async fn share(
     );
     let _ = std::io::Write::flush(&mut std::io::stdout());
     if let Some(mut version) = version {
+        let mut ready_needs_update = false;
         let stop = wait_for_stop();
         tokio::pin!(stop);
         let mut ticks = tokio::time::interval_at(
@@ -712,10 +713,16 @@ async fn share(
                         if next_version != version {
                             let next = export_repo(&conn)?;
                             if next != contents {
-                                publish_repo(&online, &manifest, &next)?;
+                                let announcement = publish_repo(&online, &manifest, &next)?;
+                                info.digest = announcement.digest;
                                 contents = next;
+                                ready_needs_update = ready_file.is_some();
                             }
                             version = next_version;
+                        }
+                        if ready_needs_update && let Some(path) = ready_file {
+                            write_ready(path, &info)?;
+                            ready_needs_update = false;
                         }
                         Ok(())
                     })();
@@ -1091,6 +1098,8 @@ fn dial_socket(endpoint: &BusEndpoint) -> Result<SocketAddr, String> {
 }
 
 fn write_ready(path: &Path, info: &ShareInfo) -> Result<(), String> {
+    use std::io::Write;
+
     let body = serde_json::to_vec_pretty(&json!({
         "endpoint_id": info.endpoint_id,
         "dial": info.dial,
@@ -1099,8 +1108,33 @@ fn write_ready(path: &Path, info: &ShareInfo) -> Result<(), String> {
         "listening": true,
     }))
     .map_err(|err| err.to_string())?;
-    write_secret_file(path, &body)?;
-    Ok(())
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+        tighten(parent.to_path_buf())?;
+    }
+    let tmp = parent
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".kimetsu-ready-{}.tmp", ulid::Ulid::new()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|err| format!("{}: {err}", tmp.display()))?;
+    let written = file.write_all(&body);
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|err| format!("{}: {err}", path.display()))
 }
 
 fn absorb_roster_file(dir: &Path, state: &StateFile) -> Result<(), String> {

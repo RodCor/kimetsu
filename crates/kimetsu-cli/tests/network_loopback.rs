@@ -831,6 +831,9 @@ fn live_share_refreshes_after_recording_a_repo_fact() {
     record(&network.alice.workspace, initial);
     let share = network.alice.share();
     let first = json_output(receiver.request(&receiver.workspace, &[&share.peer], false));
+    let ready_file = network.alice.state.join("ready.json");
+    let ready = || serde_json::from_slice::<Value>(&fs::read(&ready_file).unwrap()).unwrap();
+    assert_eq!(ready()["digest"], first["digest"]);
     assert_eq!(active_on(&receiver.workspace, initial, MountLevel::Repo), 1);
 
     record(&network.alice.workspace, late);
@@ -848,6 +851,12 @@ fn live_share_refreshes_after_recording_a_repo_fact() {
     };
     let latency = recorded.elapsed();
     assert_ne!(pulled["digest"], first["digest"]);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while ready()["digest"] != pulled["digest"] {
+        assert!(Instant::now() < deadline, "ready file kept the old digest");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ready()["peer"], share.peer);
     assert_eq!(pulled["imported"], 1);
     assert_eq!(pulled["deduped"], 1);
     println!(
