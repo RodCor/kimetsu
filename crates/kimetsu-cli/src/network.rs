@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
+use kimetsu_brain::mount::{SignedPackContents, prepare_signed_pack};
 use kimetsu_brain::packs::ImportSummary;
 use kimetsu_brain::signed_pack::{PackManifest, PackSigner, TrustStore};
 use kimetsu_bus::{
@@ -398,6 +399,7 @@ fn cmd_share(args: NetworkShareArgs) -> Result<(), String> {
         &workspace,
         &session,
         args.ready_file.as_deref(),
+        Duration::from_secs(u64::from(args.refresh_interval)),
     ))
 }
 
@@ -657,10 +659,24 @@ async fn share(
     workspace: &Path,
     session: &SessionOpts,
     ready_file: Option<&Path>,
+    refresh_interval: Duration,
 ) -> Result<(), String> {
     let online = open_endpoint(dir, session).await?;
-    let gzip = export_repo(workspace, &online.signer, &online.state.group)?;
-    let announcement = online.endpoint.publish_pack(&gzip, &online.signer)?;
+    let (_, _, conn) =
+        kimetsu_brain::project::load_project(workspace).map_err(|err| err.to_string())?;
+    let version = if refresh_interval.is_zero() {
+        None
+    } else {
+        Some(repo_data_version(&conn)?)
+    };
+    let manifest = PackManifest {
+        name: Some(online.state.group.clone()),
+        version: Some("1".into()),
+        description: Some("repo memories shared with the kimetsu network".into()),
+        exported_at: None,
+    };
+    let mut contents = export_repo(&conn)?;
+    let announcement = publish_repo(&online, &manifest, &contents)?;
     let dial = dial_socket(&online.endpoint)?;
     let info = ShareInfo {
         endpoint_id: online.endpoint.id().to_string(),
@@ -679,7 +695,39 @@ async fn share(
         if session.map_ports { "on" } else { "off" }
     );
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    wait_for_stop().await;
+    if let Some(mut version) = version {
+        let stop = wait_for_stop();
+        tokio::pin!(stop);
+        let mut ticks = tokio::time::interval_at(
+            tokio::time::Instant::now() + refresh_interval,
+            refresh_interval,
+        );
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                _ = ticks.tick() => {
+                    let updated = (|| -> Result<(), String> {
+                        let next_version = repo_data_version(&conn)?;
+                        if next_version != version {
+                            let next = export_repo(&conn)?;
+                            if next != contents {
+                                publish_repo(&online, &manifest, &next)?;
+                                contents = next;
+                            }
+                            version = next_version;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = updated {
+                        eprintln!("Could not refresh shared repo memories: {err}");
+                    }
+                }
+            }
+        }
+    } else {
+        wait_for_stop().await;
+    }
     let _ = absorb_roster_file(dir, &online.state);
     online.endpoint.close().await;
     Ok(())
@@ -778,49 +826,74 @@ impl PullDestination<'_> {
         multi: bool,
     ) -> PeerResult {
         let mut result = PeerResult::new(target);
-        let announcements = match announcements {
+        let mut announcements = match announcements {
             Ok(announcements) => announcements,
             Err(error) => {
                 result.fail(error);
                 return result;
             }
         };
-        for item in announcements
-            .into_iter()
-            .filter(|item| repo_only(&item.scopes))
-        {
-            let fetch = kimetsu_sdk::request_pack(
-                endpoint,
-                PackRequest {
-                    peer: target.clone(),
-                    digest: item.digest.clone(),
-                    destination: MountLevel::Repo,
-                    grants: self.grants.clone(),
-                    trust: self.trust.clone(),
-                    brain: self.workspace.to_path_buf(),
-                },
-            );
-            let imported = if multi {
-                tokio::time::timeout(PEER_TIMEOUT, fetch)
-                    .await
-                    .unwrap_or_else(|_| Err("timed out requesting a pack from that peer".into()))
-            } else {
-                fetch.await
-            };
-            match imported {
-                Ok(summary) => {
-                    let counts = ImportCounts::from(summary);
-                    if !multi || !counts.is_empty() {
-                        result.status = PeerStatus::Ok;
-                        result.digest = Some(item.digest);
+        let mut retry = true;
+        'announcements: loop {
+            for item in std::mem::take(&mut announcements)
+                .into_iter()
+                .filter(|item| repo_only(&item.scopes))
+            {
+                let fetch = kimetsu_sdk::request_pack(
+                    endpoint,
+                    PackRequest {
+                        peer: target.clone(),
+                        digest: item.digest.clone(),
+                        destination: MountLevel::Repo,
+                        grants: self.grants.clone(),
+                        trust: self.trust.clone(),
+                        brain: self.workspace.to_path_buf(),
+                    },
+                );
+                let imported = if multi {
+                    tokio::time::timeout(PEER_TIMEOUT, fetch)
+                        .await
+                        .unwrap_or_else(
+                            |_| Err("timed out requesting a pack from that peer".into()),
+                        )
+                } else {
+                    fetch.await
+                };
+                match imported {
+                    Ok(summary) => {
+                        let counts = ImportCounts::from(summary);
+                        if !multi || !counts.is_empty() {
+                            result.status = PeerStatus::Ok;
+                            result.digest = Some(item.digest);
+                        }
+                        result.counts.add(&counts);
                     }
-                    result.counts.add(&counts);
-                }
-                Err(error) => {
-                    result.fail(error);
-                    break;
+                    Err(error) => {
+                        // A live publisher can replace its snapshot between the
+                        // announcement and fetch streams. Retry only before import.
+                        if retry
+                            && result.status == PeerStatus::Empty
+                            && error == "peer rejected request_pack: digest is not announced"
+                        {
+                            retry = false;
+                            match exchange_announcements(endpoint, target).await {
+                                Ok(updated)
+                                    if updated.iter().any(|next| {
+                                        repo_only(&next.scopes) && next.digest != item.digest
+                                    }) =>
+                                {
+                                    announcements = updated;
+                                    continue 'announcements;
+                                }
+                                _ => {}
+                            }
+                        }
+                        result.fail(error);
+                        break;
+                    }
                 }
             }
+            break;
         }
         result
     }
@@ -964,22 +1037,19 @@ async fn open_endpoint(dir: &Path, session: &SessionOpts) -> Result<Online, Stri
     })
 }
 
-fn export_repo(workspace: &Path, signer: &PackSigner, group: &str) -> Result<Vec<u8>, String> {
-    let manifest = PackManifest {
-        name: Some(group.to_string()),
-        version: Some("1".into()),
-        description: Some("repo memories shared with the kimetsu network".into()),
-        exported_at: None,
-    };
-    let (gzip, scrub) = kimetsu_sdk::export_signed_pack(
-        workspace,
+fn repo_data_version(conn: &rusqlite::Connection) -> Result<i64, String> {
+    conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+        .map_err(|err| err.to_string())
+}
+
+fn export_repo(conn: &rusqlite::Connection) -> Result<SignedPackContents, String> {
+    let (contents, scrub) = prepare_signed_pack(
+        conn,
         &MountGrants::repo_read_only(),
         MountLevel::Repo,
         false,
         false,
-        &manifest,
         true,
-        signer,
     )
     .map_err(|err| err.to_string())?;
     if !scrub.is_clean() {
@@ -988,7 +1058,20 @@ fn export_repo(workspace: &Path, signer: &PackSigner, group: &str) -> Result<Vec
             scrub.summary()
         ));
     }
-    Ok(gzip)
+    Ok(contents)
+}
+
+fn publish_repo(
+    online: &Online,
+    manifest: &PackManifest,
+    contents: &SignedPackContents,
+) -> Result<Announcement, String> {
+    let gzip = contents
+        .seal(manifest, &online.signer)
+        .map_err(|err| err.to_string())?;
+    online
+        .endpoint
+        .replace_published_pack(&gzip, &online.signer)
 }
 
 fn dial_socket(endpoint: &BusEndpoint) -> Result<SocketAddr, String> {

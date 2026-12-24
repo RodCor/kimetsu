@@ -260,15 +260,52 @@ pub fn export_signed_pack(
     strict: bool,
     signer: &signed_pack::PackSigner,
 ) -> KimetsuResult<(Vec<u8>, ScrubReport)> {
-    if matches!(level, MountLevel::Run | MountLevel::Session) {
-        return Err("export_pack refuses run and session mounts".into());
+    check_pack_export(grants, level)?;
+    let (_, _, conn) = project::load_project(start)?;
+    let (contents, scrub) = prepare_signed_pack(&conn, grants, level, redact, redact_tags, strict)?;
+    Ok((contents.seal(manifest, signer)?, scrub))
+}
+
+#[derive(PartialEq)]
+pub struct SignedPackContents {
+    level: MountLevel,
+    memories: Vec<MemoryExport>,
+    links: Vec<signed_pack::SupersedeLink>,
+}
+
+impl SignedPackContents {
+    pub fn seal(
+        &self,
+        manifest: &PackManifest,
+        signer: &signed_pack::PackSigner,
+    ) -> KimetsuResult<Vec<u8>> {
+        let scopes = [self.level.as_str().to_string()];
+        let json = signer.seal_with_supersedes(manifest, &scopes, &self.memories, &self.links)?;
+        Ok(signed_pack::encode_gzip(&json)?)
     }
-    if !grants.can_read(level) {
-        return Err(format!("export requires read on {level}").into());
-    }
-    let (memories, mut scrub) =
-        packs::export_memories(start, Some(scope_for(level)), None, redact, redact_tags)?;
-    let (links, link_scrub) = crate::federated::collect_links(start, level, redact, redact_tags)?;
+}
+
+/// Read and scrub the signed pack body independently of signing it.
+pub fn prepare_signed_pack(
+    conn: &rusqlite::Connection,
+    grants: &MountGrants,
+    level: MountLevel,
+    redact: bool,
+    redact_tags: bool,
+    strict: bool,
+) -> KimetsuResult<(SignedPackContents, ScrubReport)> {
+    check_pack_export(grants, level)?;
+    let snapshot = conn.unchecked_transaction()?;
+    let (memories, mut scrub) = packs::export_memories_with_conn(
+        &snapshot,
+        Some(scope_for(level)),
+        None,
+        redact,
+        redact_tags,
+    )?;
+    let (links, link_scrub) =
+        crate::federated::collect_links(&snapshot, level, redact, redact_tags)?;
+    snapshot.commit()?;
     scrub.total += link_scrub.total;
     for (kind, count) in link_scrub.kinds {
         *scrub.kinds.entry(kind).or_insert(0) += count;
@@ -280,10 +317,24 @@ pub fn export_signed_pack(
         )
         .into());
     }
-    let scopes = vec![level.as_str().to_string()];
-    let json = signer.seal_with_supersedes(manifest, &scopes, &memories, &links)?;
-    let bytes = signed_pack::encode_gzip(&json)?;
-    Ok((bytes, scrub))
+    Ok((
+        SignedPackContents {
+            level,
+            memories,
+            links,
+        },
+        scrub,
+    ))
+}
+
+fn check_pack_export(grants: &MountGrants, level: MountLevel) -> KimetsuResult<()> {
+    if matches!(level, MountLevel::Run | MountLevel::Session) {
+        return Err("export_pack refuses run and session mounts".into());
+    }
+    if !grants.can_read(level) {
+        return Err(format!("export requires read on {level}").into());
+    }
+    Ok(())
 }
 
 /// `import_pack` for `kimetsu_pack` 2. Signature and scope checks finish

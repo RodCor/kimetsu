@@ -316,6 +316,24 @@ impl BusEndpoint {
     /// Publish a verified v2 pack. v1 and unsigned bytes are refused, so
     /// this process does not put them on the wire.
     pub fn publish_pack(&self, gzip: &[u8], signer: &PackSigner) -> Result<Announcement, String> {
+        self.stage_pack(gzip, signer, false)
+    }
+
+    /// Publish the only current snapshot for a single-pack endpoint.
+    pub fn replace_published_pack(
+        &self,
+        gzip: &[u8],
+        signer: &PackSigner,
+    ) -> Result<Announcement, String> {
+        self.stage_pack(gzip, signer, true)
+    }
+
+    fn stage_pack(
+        &self,
+        gzip: &[u8],
+        signer: &PackSigner,
+        replace: bool,
+    ) -> Result<Announcement, String> {
         let json = signed_pack::decode_network_pack_bytes(gzip)?;
         let verified = signed_pack::verify_pack_json(&json)?;
         if verified.signer_hex != signer.public_key_hex() {
@@ -337,18 +355,24 @@ impl BusEndpoint {
             ttl_secs: 60,
         };
         announcement.validate()?;
-        self.inner.presence.record(announcement.clone())?;
-        self.inner
+        let mut packs = self
+            .inner
             .packs
             .lock()
-            .map_err(|_| "pack lock poisoned".to_string())?
-            .insert(
-                verified.digest_hex,
-                StagedPack {
-                    gzip: gzip.to_vec(),
-                    announcement: announcement.clone(),
-                },
-            );
+            .map_err(|_| "pack lock poisoned".to_string())?;
+        if replace {
+            self.inner.presence.record_latest(announcement.clone())?;
+            packs.clear();
+        } else {
+            self.inner.presence.record(announcement.clone())?;
+        }
+        packs.insert(
+            verified.digest_hex,
+            StagedPack {
+                gzip: gzip.to_vec(),
+                announcement: announcement.clone(),
+            },
+        );
         Ok(announcement)
     }
 

@@ -821,3 +821,37 @@ fn benchmark_multi_peer_pull() {
         })
     );
 }
+
+#[test]
+fn live_share_refreshes_after_recording_a_repo_fact() {
+    let network = TestNetwork::new();
+    let receiver = network.join("receiver");
+    let initial = "Birch markers identify the north trail";
+    let late = "Willow markers identify the west trail";
+    record(&network.alice.workspace, initial);
+    let share = network.alice.share();
+    let first = json_output(receiver.request(&receiver.workspace, &[&share.peer], false));
+    assert_eq!(active_on(&receiver.workspace, initial, MountLevel::Repo), 1);
+
+    record(&network.alice.workspace, late);
+    let recorded = Instant::now();
+    let pulled = loop {
+        let pulled = json_output(receiver.request(&receiver.workspace, &[&share.peer], false));
+        if active_on(&receiver.workspace, late, MountLevel::Repo) == 1 {
+            break pulled;
+        }
+        assert!(
+            recorded.elapsed() < Duration::from_secs(10),
+            "late fact did not arrive"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let latency = recorded.elapsed();
+    assert_ne!(pulled["digest"], first["digest"]);
+    assert_eq!(pulled["imported"], 1);
+    assert_eq!(pulled["deduped"], 1);
+    println!(
+        "{}",
+        json!({"late_arrived_live": true, "pullable_after_ms": latency.as_secs_f64() * 1_000.0})
+    );
+}

@@ -19,7 +19,7 @@ use crate::project::{add_memory, invalidate_memory, load_project, load_project_r
 /// instance-specific data (`memory_id`, `usefulness_score`, `use_count`) is
 /// intentionally excluded so importing always creates a fresh row with clean
 /// stats.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryExport {
     pub text: String,
     pub scope: String,
@@ -326,6 +326,17 @@ pub fn export_memories(
     redact: bool,
     redact_tags: bool,
 ) -> KimetsuResult<(Vec<MemoryExport>, ScrubReport)> {
+    let (_, _, conn) = load_project(start)?;
+    export_memories_with_conn(&conn, scope, kind, redact, redact_tags)
+}
+
+pub(crate) fn export_memories_with_conn(
+    conn: &rusqlite::Connection,
+    scope: Option<MemoryScope>,
+    kind: Option<MemoryKind>,
+    redact: bool,
+    redact_tags: bool,
+) -> KimetsuResult<(Vec<MemoryExport>, ScrubReport)> {
     if matches!(scope, Some(MemoryScope::Run) | Some(MemoryScope::Session)) {
         return Err("export_pack refuses run and session mounts".into());
     }
@@ -357,13 +368,11 @@ pub fn export_memories(
         params_vec.push(kind.to_string());
         sql.push_str(&format!(" AND lower(kind) = lower(?{})", params_vec.len()));
     }
-    sql.push_str(" ORDER BY created_at DESC");
+    sql.push_str(" ORDER BY created_at DESC, memory_id");
 
     // Project-level memories only (user brain memories live in a separate DB;
     // callers wanting the user brain should call with scope=GlobalUser on the
     // user-brain path, or simply use list_memories which merges both).
-    let (_paths, _config, conn) = load_project(start)?;
-
     let mut stmt = conn.prepare(&sql)?;
     let refs: Vec<&dyn rusqlite::ToSql> = params_vec
         .iter()
