@@ -326,6 +326,9 @@ pub fn export_memories(
     redact: bool,
     redact_tags: bool,
 ) -> KimetsuResult<(Vec<MemoryExport>, ScrubReport)> {
+    if matches!(scope, Some(MemoryScope::Run) | Some(MemoryScope::Session)) {
+        return Err("export_pack refuses run and session mounts".into());
+    }
     let (_, _, conn) = load_project(start)?;
     export_memories_with_conn(&conn, scope, kind, redact, redact_tags)
 }
@@ -337,9 +340,6 @@ pub(crate) fn export_memories_with_conn(
     redact: bool,
     redact_tags: bool,
 ) -> KimetsuResult<(Vec<MemoryExport>, ScrubReport)> {
-    if matches!(scope, Some(MemoryScope::Run) | Some(MemoryScope::Session)) {
-        return Err("export_pack refuses run and session mounts".into());
-    }
     // `created_at` rides in the JSON so an import can keep origin order.
     // Unfiltered export still drops run telemetry and session resume text.
     // A named repo mount also reads alias-window `project` rows, and the
@@ -740,4 +740,23 @@ fn active_memory_ids_in_scopes(start: &Path, scopes: &[MemoryScope]) -> KimetsuR
         }
     }
     Ok(ids)
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_ephemeral_export_before_opening_the_brain() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        for scope in [MemoryScope::Run, MemoryScope::Session] {
+            let err = export_memories(&missing, Some(scope), None, false, false).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "export_pack refuses run and session mounts"
+            );
+        }
+        assert!(!missing.exists());
+    }
 }
