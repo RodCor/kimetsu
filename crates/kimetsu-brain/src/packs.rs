@@ -23,7 +23,7 @@ use crate::project::{
 /// instance-specific data (`memory_id`, `usefulness_score`, `use_count`) is
 /// intentionally excluded so importing always creates a fresh row with clean
 /// stats.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryExport {
     pub text: String,
     pub scope: String,
@@ -333,6 +333,17 @@ pub fn export_memories(
     if matches!(scope, Some(MemoryScope::Run) | Some(MemoryScope::Session)) {
         return Err("export_pack refuses run and session mounts".into());
     }
+    let (_, _, conn) = load_project(start)?;
+    export_memories_with_conn(&conn, scope, kind, redact, redact_tags)
+}
+
+pub(crate) fn export_memories_with_conn(
+    conn: &rusqlite::Connection,
+    scope: Option<MemoryScope>,
+    kind: Option<MemoryKind>,
+    redact: bool,
+    redact_tags: bool,
+) -> KimetsuResult<(Vec<MemoryExport>, ScrubReport)> {
     // `created_at` rides in the JSON so an import can keep origin order.
     // Unfiltered export still drops run telemetry and session resume text.
     // A named repo mount also reads alias-window `project` rows, and the
@@ -361,13 +372,11 @@ pub fn export_memories(
         params_vec.push(kind.to_string());
         sql.push_str(&format!(" AND lower(kind) = lower(?{})", params_vec.len()));
     }
-    sql.push_str(" ORDER BY created_at DESC");
+    sql.push_str(" ORDER BY created_at DESC, memory_id");
 
     // Project-level memories only (user brain memories live in a separate DB;
     // callers wanting the user brain should call with scope=GlobalUser on the
     // user-brain path, or simply use list_memories which merges both).
-    let (_paths, _config, conn) = load_project(start)?;
-
     let mut stmt = conn.prepare(&sql)?;
     let refs: Vec<&dyn rusqlite::ToSql> = params_vec
         .iter()
@@ -848,4 +857,23 @@ fn active_memory_ids_in_scopes(start: &Path, scopes: &[MemoryScope]) -> KimetsuR
         }
     }
     Ok(ids)
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_ephemeral_export_before_opening_the_brain() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        for scope in [MemoryScope::Run, MemoryScope::Session] {
+            let err = export_memories(&missing, Some(scope), None, false, false).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "export_pack refuses run and session mounts"
+            );
+        }
+        assert!(!missing.exists());
+    }
 }

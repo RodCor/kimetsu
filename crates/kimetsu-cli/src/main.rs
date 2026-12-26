@@ -2350,7 +2350,10 @@ struct NetworkShareArgs {
     /// Ask the router to open a UDP port (UPnP / NAT-PMP). Off by default.
     #[arg(long)]
     map_ports: bool,
-    /// After the socket is up, write `{endpoint_id, dial, peer, digest}` here.
+    /// Seconds between checking for repo changes. Use 0 for a fixed snapshot.
+    #[arg(long, default_value_t = 2)]
+    refresh_interval: u32,
+    /// Write `{endpoint_id, dial, peer, digest}` here when a snapshot is published.
     #[arg(long)]
     ready_file: Option<PathBuf>,
 }

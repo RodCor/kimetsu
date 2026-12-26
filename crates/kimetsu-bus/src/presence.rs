@@ -59,14 +59,23 @@ impl PresenceStore {
     }
 
     pub fn record(&self, announcement: Announcement) -> Result<(), String> {
+        self.record_with(announcement, false)
+    }
+
+    pub(crate) fn record_latest(&self, announcement: Announcement) -> Result<(), String> {
+        self.record_with(announcement, true)
+    }
+
+    fn record_with(&self, announcement: Announcement, replace: bool) -> Result<(), String> {
         announcement.validate()?;
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| "presence lock poisoned".to_string())?;
-        guard
-            .announcements
-            .retain(|stored| stored.announcement.digest != announcement.digest);
+        guard.announcements.retain(|stored| {
+            stored.announcement.digest != announcement.digest
+                && (!replace || stored.announcement.endpoint_id != announcement.endpoint_id)
+        });
         guard.announcements.push(StoredAnnouncement {
             announcement,
             received_at_secs: now_secs(),

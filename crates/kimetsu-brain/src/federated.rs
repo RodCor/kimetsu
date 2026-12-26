@@ -30,7 +30,7 @@ pub(crate) struct ApplyCounts {
 
 /// Supersede events on `level`, scrubbed the same way as the memory rows.
 pub(crate) fn collect_links(
-    start: &Path,
+    conn: &Connection,
     level: MountLevel,
     redact: bool,
     redact_tags: bool,
@@ -57,7 +57,6 @@ pub(crate) fn collect_links(
            AND lower(pred.scope) IN ({marks})
          ORDER BY 5, pred.memory_id"
     );
-    let (_paths, _config, conn) = load_project(start)?;
     let mut stmt = conn.prepare(&sql)?;
     let values: Vec<String> = scopes.iter().copied().map(str::to_string).collect();
     let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value as _).collect();
