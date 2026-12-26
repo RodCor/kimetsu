@@ -284,8 +284,8 @@ pub fn forget_entities(conn: &Connection, memory_id: &str) -> KimetsuResult<()> 
 /// builder is O(corpus²) in the worst case and only ever ran when someone
 /// remembered to invoke `kimetsu brain graph build` — which is why the graph
 /// was empty in practice and `graph-lite` retrieval quietly behaved like flat.
-/// Here the work is one indexed lookup against `memory_entities`, bounded by
-/// `max_fan_out`, cheap enough to run on every write.
+/// The ranked lookup against `memory_entities` returns at most `max_fan_out`
+/// proposals per write.
 ///
 /// Returns proposals with `src < dst` (matching the batch builder's
 /// convention), sorted by descending overlap so the fan-out cap keeps the
@@ -301,20 +301,21 @@ pub fn incremental_edges_for_memory(
         max_fan_out
     };
 
-    // Count shared entities with every other ACTIVE memory, strongest first.
-    // Ties break on memory_id so the result is deterministic.
-    let mut stmt = conn.prepare(
+    // Group matching entities before checking whether the memory is active,
+    // so a candidate's state is looked up once, not once per shared entity.
+    let mut stmt = conn.prepare_cached(
         "SELECT other.memory_id, COUNT(*) AS shared
-         FROM memory_entities AS mine
-         JOIN memory_entities AS other
-           ON other.entity = mine.entity AND other.memory_id != mine.memory_id
-         JOIN memories AS m
-           ON m.memory_id = other.memory_id
-         WHERE mine.memory_id = ?1
-           AND m.invalidated_at IS NULL
-           AND m.superseded_by IS NULL
+         FROM memory_entities AS other
+         WHERE other.entity IN (SELECT entity FROM memory_entities WHERE memory_id = ?1)
+           AND other.memory_id != ?1
          GROUP BY other.memory_id
          HAVING shared >= ?2
+           AND EXISTS (
+               SELECT 1 FROM memories AS m
+               WHERE m.memory_id = other.memory_id
+                 AND m.invalidated_at IS NULL
+                 AND m.superseded_by IS NULL
+           )
          ORDER BY shared DESC, other.memory_id ASC
          LIMIT ?3",
     )?;
