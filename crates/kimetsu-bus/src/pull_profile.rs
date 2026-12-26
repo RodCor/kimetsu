@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use kimetsu_brain::graph::{self, EdgeProposal};
 use kimetsu_brain::mount::MountGrants;
 use kimetsu_brain::packs::MemoryExport;
 use kimetsu_brain::signed_pack::{self, PackManifest, PackSigner, TrustStore};
@@ -56,6 +57,114 @@ impl Drop for Timer {
 
 const TRIALS: usize = 5;
 
+#[derive(Clone, Copy)]
+enum Fixture {
+    Repeated,
+    Varied,
+}
+
+impl Fixture {
+    const ALL: [Self; 2] = [Self::Repeated, Self::Varied];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Repeated => "repeated",
+            Self::Varied => "varied",
+        }
+    }
+
+    fn text(self, i: usize) -> String {
+        match self {
+            Self::Repeated => format!(
+                "Station {i:05} stores its calibration log in cabinet {}",
+                i % 139
+            ),
+            Self::Varied => {
+                let (area, activity) = [
+                    ("orbit", "Telemetry validates spacecraft trajectories"),
+                    ("kitchen", "Fermentation preserves seasonal vegetables"),
+                    ("storage", "Checksums protect archived snapshots"),
+                    ("garden", "Irrigation supports perennial seedlings"),
+                    ("transit", "Dispatch coordinates regional tramways"),
+                    ("studio", "Pigments brighten watercolor portraits"),
+                    ("clinic", "Sterilization protects surgical instruments"),
+                    ("finance", "Reconciliation matches ledger entries"),
+                ][i % 8];
+                format!("[tags: {area} cohort{}] {activity}; record {i:05}", i % 31)
+            }
+        }
+    }
+}
+
+#[test]
+fn incremental_edges_match_main_on_pull_fixtures() {
+    const FACTS: usize = 260;
+    for fixture in Fixture::ALL {
+        let brain = tempfile::tempdir().unwrap();
+        kimetsu_brain::project::init_project_at_root(brain.path(), true).unwrap();
+        let (_, _, conn) = kimetsu_brain::project::load_project_at_root(brain.path()).unwrap();
+        let mut reference = conn
+            .prepare(
+                "SELECT other.memory_id, COUNT(*) AS shared
+                 FROM memory_entities AS mine
+                 JOIN memory_entities AS other
+                   ON other.entity = mine.entity AND other.memory_id != mine.memory_id
+                 JOIN memories AS m ON m.memory_id = other.memory_id
+                 WHERE mine.memory_id = ?1
+                   AND m.invalidated_at IS NULL
+                   AND m.superseded_by IS NULL
+                 GROUP BY other.memory_id
+                 HAVING shared >= 2
+                 ORDER BY shared DESC, other.memory_id ASC
+                 LIMIT ?2",
+            )
+            .unwrap();
+        for i in 0..FACTS {
+            let id = format!("m{:05}", i * 97 % 263);
+            let text = fixture.text(i);
+            conn.execute(
+                "INSERT INTO memories
+                 (memory_id, scope, kind, text, normalized_text, confidence,
+                  provenance_snapshot_json, created_at, invalidated_at, superseded_by)
+                 VALUES (?1, 'repo', 'fact', ?2, ?2, 0.95, '{}', '2024-01-01T00:00:00Z',
+                         CASE WHEN ?3 = 0 THEN '2024-01-02T00:00:00Z' END,
+                         CASE WHEN ?3 = 8 THEN 'successor' END)",
+                (&id, &text, i as i64),
+            )
+            .unwrap();
+            graph::project_entities(&conn, &id, &text).unwrap();
+
+            for cap in [0, 1, FACTS] {
+                let limit = if cap == 0 {
+                    graph::DEFAULT_MAX_FAN_OUT
+                } else {
+                    cap
+                };
+                let expected = reference
+                    .query_map((&id, limit as i64), |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .map(|other| {
+                        let mut endpoints = [other.unwrap(), id.clone()];
+                        endpoints.sort_unstable();
+                        let [src_id, dst_id] = endpoints;
+                        EdgeProposal {
+                            src_id,
+                            dst_id,
+                            edge_type: graph::RELATES_TO.to_string(),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    graph::incremental_edges_for_memory(&conn, &id, cap).unwrap(),
+                    expected,
+                    "{} fixture, {id}, fan-out {cap}",
+                    fixture.name(),
+                );
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "manual signed-pack stage profile on QUIC loopback"]
 fn profile_signed_loopback_pull() {
@@ -73,14 +182,16 @@ fn profile_signed_loopback_pull() {
                     } else {
                         &[10, 100, 1_000, 5_000]
                     };
-                for &facts in sizes {
-                    profile_size(facts).await;
+                for fixture in Fixture::ALL {
+                    for &facts in sizes {
+                        profile_size(facts, fixture).await;
+                    }
                 }
             });
     });
 }
 
-async fn profile_size(facts: usize) {
+async fn profile_size(facts: usize, fixture: Fixture) {
     let root = tempfile::tempdir().unwrap();
     let sender_key = SecretKey::generate();
     let receiver_key = SecretKey::generate();
@@ -113,10 +224,7 @@ async fn profile_size(facts: usize) {
     let peer = sender.direct_addr().await.unwrap();
     let memories: Vec<_> = (0..facts)
         .map(|i| MemoryExport {
-            text: format!(
-                "Station {i:05} stores its calibration log in cabinet {}",
-                i % 139
-            ),
+            text: fixture.text(i),
             scope: "repo".into(),
             kind: "fact".into(),
             confidence: 0.95,
@@ -203,7 +311,8 @@ async fn profile_size(facts: usize) {
         println!(
             "{}",
             json!({
-                "facts": facts, "gzip_bytes": gzip.len(), "mode": mode, "trials": TRIALS,
+                "facts": facts, "fixture": fixture.name(), "gzip_bytes": gzip.len(), "mode": mode,
+                "trials": TRIALS,
                 "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
                 "total_ms": median(0), "announcements_ms": median(1), "fetch_hello_ms": median(2),
                 "transfer_without_sender_verify_ms": median(3), "sender_verify_ms": median(4),
