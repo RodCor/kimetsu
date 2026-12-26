@@ -8,13 +8,14 @@ use kimetsu_core::ids::RunId;
 use kimetsu_core::paths::ProjectPaths;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use ulid::Ulid;
 
 /// How long `acquire` blocks waiting for a held lock before giving up.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long to sleep between poll attempts.
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+const LOCK_PAYLOAD_WRITE_GRACE: Duration = Duration::from_secs(5);
 
 /// A short write op whose lock is older than this is certainly from a dead
 /// holder (quick writes complete in milliseconds).
@@ -82,35 +83,17 @@ pub(crate) fn acquire_with_timeout(
         started_at: OffsetDateTime::now_utc(),
     };
     let serialized = serde_json::to_string_pretty(&payload)?;
-    let pending = paths
-        .lock_file
-        .with_extension(format!("{}.pending", Ulid::new()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&pending)?;
-    let prepared = file
-        .write_all(serialized.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    // Publish the complete payload without replacing an existing holder.
-    let result = prepared
-        .map_err(Into::into)
-        .and_then(|()| publish_lock(paths, &pending, timeout));
-    let _ = fs::remove_file(pending);
-    result
-}
-
-fn publish_lock(
-    paths: &ProjectPaths,
-    pending: &Path,
-    timeout: Duration,
-) -> KimetsuResult<ProjectLock> {
     let deadline = Instant::now() + timeout;
 
     loop {
-        match fs::hard_link(pending, &paths.lock_file) {
-            Ok(()) => {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&paths.lock_file)
+        {
+            Ok(mut file) => {
+                file.write_all(serialized.as_bytes())?;
+                file.sync_all()?;
                 return Ok(ProjectLock {
                     path: paths.lock_file.clone(),
                     active: true,
@@ -120,7 +103,7 @@ fn publish_lock(
                 // Check if the existing lock is stale (dead holder or corrupt).
                 if lock_is_stale(&paths.lock_file) {
                     // Best-effort removal; if another racer beats us here the
-                    // next loop iteration will retry publishing the lock.
+                    // next loop iteration will retry create_new.
                     let _ = fs::remove_file(&paths.lock_file);
                     continue;
                 }
@@ -145,7 +128,7 @@ fn publish_lock(
 /// Returns `true` when the lock at `lock_file` should be reclaimed.
 ///
 /// Staleness criteria (conservative — when in doubt, return `false`):
-/// * Payload cannot be parsed (corrupt / empty) → stale.
+/// * Unreadable or malformed payload older than the write grace → stale.
 /// * Holder PID is no longer alive → stale.
 /// * PID liveness is indeterminate AND the lock is implausibly old for a
 ///   short write command → stale (age safety-net).
@@ -153,12 +136,12 @@ fn lock_is_stale(lock_file: &Path) -> bool {
     let content = match fs::read_to_string(lock_file) {
         Ok(s) => s,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return true, // unreadable → treat as stale
+        Err(_) => return lock_payload_grace_elapsed(lock_file),
     };
 
     let payload: LockPayload = match serde_json::from_str(&content) {
         Ok(p) => p,
-        Err(_) => return true, // corrupt → treat as stale
+        Err(_) => return lock_payload_grace_elapsed(lock_file),
     };
 
     match process_alive(payload.pid) {
@@ -169,6 +152,14 @@ fn lock_is_stale(lock_file: &Path) -> bool {
             is_short_op_too_old(&payload)
         }
     }
+}
+
+fn lock_payload_grace_elapsed(lock_file: &Path) -> bool {
+    fs::metadata(lock_file)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= LOCK_PAYLOAD_WRITE_GRACE)
 }
 
 /// Returns `true` when `payload` looks like a quick write operation whose
@@ -470,12 +461,36 @@ mod tests {
         let paths = make_paths(&dir);
         fs::create_dir_all(&paths.kimetsu_dir).unwrap();
 
-        // Write garbage into the lock file.
-        fs::write(&paths.lock_file, b"not json at all!!!\x00\x01\x02").unwrap();
+        let mut file = fs::File::create(&paths.lock_file).unwrap();
+        file.write_all(b"not json at all!!!\x00\x01\x02").unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() - LOCK_PAYLOAD_WRITE_GRACE - Duration::from_secs(1),
+        ))
+        .unwrap();
+        drop(file);
 
         let lock = acquire_with_timeout(&paths, "test", None, Duration::from_secs(5))
             .expect("should reclaim corrupt lock and succeed");
         lock.release().unwrap();
+    }
+
+    #[test]
+    fn competing_acquirer_leaves_a_fresh_empty_lock_held() {
+        let dir = TempDir::new();
+        let paths = make_paths(&dir);
+        fs::create_dir_all(&paths.kimetsu_dir).unwrap();
+        let mut pending = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&paths.lock_file)
+            .unwrap();
+
+        for payload in [b"".as_slice(), b"{"] {
+            pending.write_all(payload).unwrap();
+            let err = acquire_with_timeout(&paths, "contender", None, Duration::ZERO).unwrap_err();
+            assert!(err.to_string().contains("project writer lock held"));
+            assert_eq!(fs::read(&paths.lock_file).unwrap(), payload);
+        }
     }
 
     // -----------------------------------------------------------------------
