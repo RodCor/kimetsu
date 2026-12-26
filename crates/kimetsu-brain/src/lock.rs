@@ -8,6 +8,7 @@ use kimetsu_core::ids::RunId;
 use kimetsu_core::paths::ProjectPaths;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use ulid::Ulid;
 
 /// How long `acquire` blocks waiting for a held lock before giving up.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -81,17 +82,35 @@ pub(crate) fn acquire_with_timeout(
         started_at: OffsetDateTime::now_utc(),
     };
     let serialized = serde_json::to_string_pretty(&payload)?;
+    let pending = paths
+        .lock_file
+        .with_extension(format!("{}.pending", Ulid::new()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pending)?;
+    let prepared = file
+        .write_all(serialized.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    // Publish the complete payload without replacing an existing holder.
+    let result = prepared
+        .map_err(Into::into)
+        .and_then(|()| publish_lock(paths, &pending, timeout));
+    let _ = fs::remove_file(pending);
+    result
+}
+
+fn publish_lock(
+    paths: &ProjectPaths,
+    pending: &Path,
+    timeout: Duration,
+) -> KimetsuResult<ProjectLock> {
     let deadline = Instant::now() + timeout;
 
     loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&paths.lock_file)
-        {
-            Ok(mut file) => {
-                file.write_all(serialized.as_bytes())?;
-                file.sync_all()?;
+        match fs::hard_link(pending, &paths.lock_file) {
+            Ok(()) => {
                 return Ok(ProjectLock {
                     path: paths.lock_file.clone(),
                     active: true,
@@ -101,7 +120,7 @@ pub(crate) fn acquire_with_timeout(
                 // Check if the existing lock is stale (dead holder or corrupt).
                 if lock_is_stale(&paths.lock_file) {
                     // Best-effort removal; if another racer beats us here the
-                    // next loop iteration will retry create_new.
+                    // next loop iteration will retry publishing the lock.
                     let _ = fs::remove_file(&paths.lock_file);
                     continue;
                 }
@@ -133,6 +152,7 @@ pub(crate) fn acquire_with_timeout(
 fn lock_is_stale(lock_file: &Path) -> bool {
     let content = match fs::read_to_string(lock_file) {
         Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
         Err(_) => return true, // unreadable → treat as stale
     };
 
@@ -352,6 +372,8 @@ mod tests {
     // -----------------------------------------------------------------------
     #[test]
     fn concurrent_acquire_serializes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let dir = TempDir::new();
         let paths = make_paths(&dir);
         fs::create_dir_all(&paths.kimetsu_dir).unwrap();
@@ -360,12 +382,14 @@ mod tests {
         // Barrier so both threads enter the acquire window at roughly the same time.
         let barrier = Arc::new(Barrier::new(2));
         let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let holders = Arc::new(AtomicUsize::new(0));
 
         let mut handles = Vec::new();
         for i in 0..2 {
             let p = Arc::clone(&paths);
             let b = Arc::clone(&barrier);
             let errs = Arc::clone(&errors);
+            let holders = Arc::clone(&holders);
             let h = std::thread::spawn(move || {
                 b.wait(); // race to the acquire
                 match acquire_with_timeout(
@@ -375,7 +399,9 @@ mod tests {
                     Duration::from_secs(10),
                 ) {
                     Ok(lock) => {
+                        assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0);
                         std::thread::sleep(Duration::from_millis(30));
+                        assert_eq!(holders.fetch_sub(1, Ordering::SeqCst), 1);
                         lock.release().unwrap();
                     }
                     Err(e) => {
