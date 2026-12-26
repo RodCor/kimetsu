@@ -310,21 +310,36 @@ pub fn import_signed_pack(
     if replace && quarantine {
         return Err("replace and quarantine cannot be combined".into());
     }
-    let mut summary = packs::import_pack(
+    let scope = scope_for(destination);
+    let writer = if !replace
+        && (quarantine || scope != MemoryScope::GlobalUser)
+        && (!verified.memories.is_empty() || (!quarantine && !verified.supersedes.is_empty()))
+    {
+        Some(project::PackWriter::open(start)?)
+    } else {
+        None
+    };
+    let mut summary = packs::import_pack_with_writer(
         start,
         &verified.memories,
-        Some(scope_for(destination)),
+        Some(scope),
         replace,
         Some(&PackRef {
             name: verified.name.clone(),
             version: verified.version.clone(),
         }),
         quarantine,
+        writer.as_ref(),
     )?;
     // Replace already retires the mount by invalidation. Quarantine must not
     // retire a local row on a signer the operator has not trusted.
     if !replace && !quarantine {
-        let applied = crate::federated::apply_links(start, destination, &verified.supersedes)?;
+        let applied = crate::federated::apply_links(
+            start,
+            destination,
+            &verified.supersedes,
+            writer.as_ref(),
+        )?;
         summary.superseded += applied.superseded;
         summary.conflicts = applied.conflicts;
     }
@@ -1094,6 +1109,191 @@ mod tests {
             std::fs::remove_dir_all(&left).ok();
             std::fs::remove_dir_all(&right).ok();
         });
+    }
+
+    #[test]
+    fn concurrent_signed_pack_imports_count_overlapping_records_once() {
+        let root = tempfile::tempdir().unwrap();
+        git_init_boundary(root.path());
+        project::init_project_at_root(root.path(), true).unwrap();
+        let grants = operator_repo();
+        let level = MountLevel::Repo;
+        let signer = signed_pack::PackSigner::generate().unwrap();
+        let mut trust = TrustStore::empty();
+        trust.allow(&signer.public_key_hex(), &[level]).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let summaries = std::thread::scope(|scope| {
+            let import = |name| {
+                let entries: Vec<_> = (0..131)
+                    .map(|i| MemoryExport {
+                        text: if i == 0 {
+                            "Both packs share this fact".into()
+                        } else {
+                            format!("{name} station {i} has an active beacon")
+                        },
+                        scope: "repo".into(),
+                        kind: "fact".into(),
+                        confidence: 0.9,
+                        created_at: None,
+                    })
+                    .collect();
+                let json = signer
+                    .seal_json(&pack_manifest(), &["repo".into()], &entries)
+                    .unwrap();
+                barrier.wait();
+                import_signed_pack(
+                    root.path(),
+                    &grants,
+                    json.as_bytes(),
+                    level,
+                    false,
+                    false,
+                    &trust,
+                )
+                .unwrap()
+            };
+            let left = scope.spawn(move || import("North"));
+            let right = scope.spawn(move || import("South"));
+            [left.join().unwrap(), right.join().unwrap()]
+        });
+        for summary in &summaries {
+            assert_eq!(summary.imported + summary.deduped, 131);
+            assert_eq!((summary.quarantined, summary.superseded), (0, 0));
+        }
+        assert_eq!(summaries.iter().map(|s| s.imported).sum::<usize>(), 261);
+        assert_eq!(summaries.iter().map(|s| s.deduped).sum::<usize>(), 1);
+        let (_, _, conn) = project::load_project_readonly(root.path()).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE scope = 'repo' AND invalidated_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 261);
+    }
+
+    #[test]
+    fn pack_import_reports_write_failure_and_still_attempts_later_entries() {
+        let root = tempfile::tempdir().unwrap();
+        git_init_boundary(root.path());
+        project::init_project_at_root(root.path(), true).unwrap();
+        let (_, _, conn) = project::load_project(root.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_fixture_memory BEFORE INSERT ON memories
+            WHEN NEW.text = 'Rejected row' BEGIN SELECT RAISE(ABORT, 'fixture write failed'); END;",
+        )
+        .unwrap();
+        let entries = ["Rejected row", "Later row"].map(|text| MemoryExport {
+            text: text.into(),
+            scope: "repo".into(),
+            kind: "fact".into(),
+            confidence: 0.9,
+            created_at: None,
+        });
+        let err =
+            packs::import_memories(root.path(), &entries, Some(MemoryScope::Repo)).unwrap_err();
+        assert!(err.to_string().contains("fixture write failed"), "{err}");
+        let text: String = conn
+            .query_row("SELECT text FROM memories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(text, "Later row");
+    }
+
+    #[test]
+    fn mixed_signed_pack_preserves_import_counts() {
+        let root = tempfile::tempdir().unwrap();
+        git_init_boundary(root.path());
+        project::init_project_at_root(root.path(), true).unwrap();
+        let grants = operator_repo();
+        let level = MountLevel::Repo;
+        let fact = |text: &str| MemoryExport {
+            text: text.into(),
+            scope: "repo".into(),
+            kind: "fact".into(),
+            confidence: 0.9,
+            created_at: None,
+        };
+        let signer = signed_pack::PackSigner::generate().unwrap();
+        let mut trust = TrustStore::empty();
+        trust.allow(&signer.public_key_hex(), &[level]).unwrap();
+        let predecessor = "Use the old parking lot";
+        let successor = "Use the north parking lot";
+        project::add_memory(
+            root.path(),
+            MemoryScope::Repo,
+            MemoryKind::Fact,
+            predecessor,
+        )
+        .unwrap();
+        let link = signed_pack::SupersedeLink {
+            predecessor: predecessor.into(),
+            predecessor_kind: "fact".into(),
+            successor: successor.into(),
+            successor_kind: "fact".into(),
+            mount: "repo".into(),
+            hlc: kimetsu_core::clock::now().to_canonical(),
+        };
+        let parking = [fact(predecessor), fact(successor), fact(successor)];
+        let json = signer
+            .seal_with_supersedes(
+                &pack_manifest(),
+                &["repo".into()],
+                &parking,
+                std::slice::from_ref(&link),
+            )
+            .unwrap();
+        let trusted = import_signed_pack(
+            root.path(),
+            &grants,
+            json.as_bytes(),
+            level,
+            false,
+            false,
+            &trust,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                trusted.imported,
+                trusted.deduped,
+                trusted.quarantined,
+                trusted.superseded,
+                trusted.conflicts
+            ),
+            (1, 2, 0, 1, 0)
+        );
+
+        let unknown = signed_pack::PackSigner::generate().unwrap();
+        let elsewhere = [
+            fact(successor),
+            fact("Use the east parking lot"),
+            fact("Use the east parking lot"),
+        ];
+        let json = unknown
+            .seal_with_supersedes(&pack_manifest(), &["repo".into()], &elsewhere, &[link])
+            .unwrap();
+        let untrusted = import_signed_pack(
+            root.path(),
+            &grants,
+            json.as_bytes(),
+            level,
+            false,
+            false,
+            &trust,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                untrusted.imported,
+                untrusted.deduped,
+                untrusted.quarantined,
+                untrusted.superseded,
+                untrusted.conflicts
+            ),
+            (0, 2, 1, 0, 0)
+        );
+        assert_eq!(superseded_events(root.path()), 1);
     }
 
     #[test]
