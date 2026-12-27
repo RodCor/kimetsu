@@ -798,7 +798,7 @@ fn duplicate_on_mount(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT memory_id FROM memories
+        "SELECT memory_id FROM memories INDEXED BY idx_memories_scope_kind_norm
          WHERE kind = ?1 AND normalized_text = ?2
            AND invalidated_at IS NULL
            AND superseded_by IS NULL
