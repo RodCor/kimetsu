@@ -19,6 +19,8 @@ pub struct PresenceStore {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PresenceFile {
     announcements: Vec<StoredAnnouncement>,
+    #[serde(skip)]
+    dirty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,7 +82,8 @@ impl PresenceStore {
             announcement,
             received_at_secs: now_secs(),
         });
-        self.flush(&guard)
+        guard.dirty = true;
+        self.flush(&mut guard)
     }
 
     pub fn list(&self) -> Result<Vec<Announcement>, String> {
@@ -101,17 +104,23 @@ impl PresenceStore {
             .inner
             .lock()
             .map_err(|_| "presence lock poisoned".to_string())?;
+        let previous_len = guard.announcements.len();
         guard.announcements.retain(|stored| {
             now.saturating_sub(stored.received_at_secs) < stored.announcement.ttl_secs
         });
-        self.flush(&guard)
+        guard.dirty |= previous_len != guard.announcements.len();
+        self.flush(&mut guard)
     }
 
-    fn flush(&self, file: &PresenceFile) -> Result<(), String> {
+    fn flush(&self, file: &mut PresenceFile) -> Result<(), String> {
+        if !file.dirty {
+            return Ok(());
+        }
         let body = serde_json::to_vec_pretty(file).map_err(|err| err.to_string())?;
         let tmp = self.path.with_extension("json.tmp");
         fs::write(&tmp, body).map_err(|err| format!("presence write: {err}"))?;
         fs::rename(&tmp, &self.path).map_err(|err| format!("presence rename: {err}"))?;
+        file.dirty = false;
         Ok(())
     }
 }
@@ -121,4 +130,48 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn announcement() -> Announcement {
+        Announcement {
+            endpoint_id: "test-endpoint".into(),
+            digest: "ab".repeat(32),
+            byte_length: 128,
+            scopes: vec!["repo".into()],
+            signer: "cd".repeat(32),
+            ttl_secs: 60,
+        }
+    }
+
+    #[test]
+    fn expiry_only_writes_when_announcements_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("presence.json");
+        let store = PresenceStore::open(&path).unwrap();
+        store.record(announcement()).unwrap();
+        let blocked = path.with_extension("json.tmp");
+        fs::create_dir(&blocked).unwrap();
+
+        store.expire().unwrap();
+        assert_eq!(PresenceStore::open(&path).unwrap().list().unwrap().len(), 1);
+
+        store.inner.lock().unwrap().announcements[0].received_at_secs = 0;
+        assert!(store.expire().is_err());
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(PresenceStore::open(&path).unwrap().list().unwrap().len(), 1);
+
+        fs::remove_dir(&blocked).unwrap();
+        store.expire().unwrap();
+        assert!(
+            PresenceStore::open(&path)
+                .unwrap()
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

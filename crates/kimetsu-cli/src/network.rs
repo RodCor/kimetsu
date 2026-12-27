@@ -664,6 +664,9 @@ async fn share(
     let online = open_endpoint(dir, session).await?;
     let (_, _, conn) =
         kimetsu_brain::project::load_project(workspace).map_err(|err| err.to_string())?;
+    let mmap_size = conn
+        .pragma_query_value(None, "mmap_size", |row| row.get::<_, i64>(0))
+        .unwrap_or(0);
     let version = if refresh_interval.is_zero() {
         None
     } else {
@@ -675,7 +678,7 @@ async fn share(
         description: Some("repo memories shared with the kimetsu network".into()),
         exported_at: None,
     };
-    let mut contents = export_repo(&conn)?;
+    let mut contents = export_repo(&conn, mmap_size)?;
     let announcement = publish_repo(&online, &manifest, &contents)?;
     let dial = dial_socket(&online.endpoint)?;
     let mut info = ShareInfo {
@@ -711,7 +714,7 @@ async fn share(
                     let updated = (|| -> Result<(), String> {
                         let next_version = repo_data_version(&conn)?;
                         if next_version != version {
-                            let next = export_repo(&conn)?;
+                            let next = export_repo(&conn, mmap_size)?;
                             if next != contents {
                                 let announcement = publish_repo(&online, &manifest, &next)?;
                                 info.digest = announcement.digest;
@@ -1049,16 +1052,20 @@ fn repo_data_version(conn: &rusqlite::Connection) -> Result<i64, String> {
         .map_err(|err| err.to_string())
 }
 
-fn export_repo(conn: &rusqlite::Connection) -> Result<SignedPackContents, String> {
-    let (contents, scrub) = prepare_signed_pack(
+fn export_repo(conn: &rusqlite::Connection, mmap_size: i64) -> Result<SignedPackContents, String> {
+    let _ = conn.pragma_update(None, "mmap_size", mmap_size);
+    let export = prepare_signed_pack(
         conn,
         &MountGrants::repo_read_only(),
         MountLevel::Repo,
         false,
         false,
         true,
-    )
-    .map_err(|err| err.to_string())?;
+    );
+    // The connection stays open for data_version, not for its snapshot pages.
+    let _ = conn.pragma_update(None, "mmap_size", 0);
+    let _ = conn.release_memory();
+    let (contents, scrub) = export.map_err(|err| err.to_string())?;
     if !scrub.is_clean() {
         return Err(format!(
             "refusing to share: the security scrub found {}. Fix those memories, then try again.",
