@@ -849,8 +849,7 @@ impl PullDestination<'_> {
                 .into_iter()
                 .filter(|item| repo_only(&item.scopes))
             {
-                let fetch = kimetsu_sdk::request_pack(
-                    endpoint,
+                let fetch = endpoint.request_announced_repo_pack(
                     PackRequest {
                         peer: target.clone(),
                         digest: item.digest.clone(),
@@ -859,6 +858,7 @@ impl PullDestination<'_> {
                         trust: self.trust.clone(),
                         brain: self.workspace.to_path_buf(),
                     },
+                    &item,
                 );
                 let imported = if multi {
                     tokio::time::timeout(PEER_TIMEOUT, fetch)

@@ -349,6 +349,50 @@ pub fn import_signed_pack(
     quarantine: bool,
     trust: &TrustStore,
 ) -> KimetsuResult<ImportSummary> {
+    import_signed_pack_inner(
+        start,
+        grants,
+        bytes,
+        destination,
+        replace,
+        quarantine,
+        trust,
+        None,
+    )
+}
+
+/// Import a verified Network delivery, allowing a future Repo pull to reuse
+/// the result for this peer and roster.
+pub fn import_network_repo_pack(
+    start: &Path,
+    grants: &MountGrants,
+    bytes: &[u8],
+    trust: &TrustStore,
+    receipt_context: &str,
+) -> KimetsuResult<ImportSummary> {
+    import_signed_pack_inner(
+        start,
+        grants,
+        bytes,
+        MountLevel::Repo,
+        false,
+        false,
+        trust,
+        Some(receipt_context),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_signed_pack_inner(
+    start: &Path,
+    grants: &MountGrants,
+    bytes: &[u8],
+    destination: MountLevel,
+    replace: bool,
+    quarantine: bool,
+    trust: &TrustStore,
+    receipt_context: Option<&str>,
+) -> KimetsuResult<ImportSummary> {
     let json = signed_pack::decode_pack_bytes(bytes)?;
     let verified = signed_pack::verify_pack_json(&json)?;
     signed_pack::reject_scope_mismatch(&verified, destination)?;
@@ -394,7 +438,97 @@ pub fn import_signed_pack(
         summary.superseded += applied.superseded;
         summary.conflicts = applied.conflicts;
     }
+    // Supersede links can be no-ops until another pack installs a missing
+    // predecessor. Quarantined packs have not entered the destination corpus.
+    if let Some(context) = receipt_context
+        && let Some(writer) = &writer
+        && !quarantine
+        && verified.supersedes.is_empty()
+    {
+        let _ = store_repo_pack_receipt(&writer.conn, context, trust, &verified);
+    }
     Ok(summary)
+}
+
+fn store_repo_pack_receipt(
+    conn: &rusqlite::Connection,
+    context: &str,
+    trust: &TrustStore,
+    verified: &signed_pack::VerifiedPack,
+) -> KimetsuResult<()> {
+    let records: Vec<_> = verified
+        .memories
+        .iter()
+        .filter_map(|entry| {
+            let kind = entry.kind.parse::<MemoryKind>().ok()?;
+            let scrubbed = crate::redact::scrub_for_export(&entry.text);
+            let redacted = crate::redact::redact_secrets(&scrubbed.text);
+            Some((
+                kind.to_string(),
+                kimetsu_core::memory::normalize_memory_text(&redacted.text),
+            ))
+        })
+        .collect();
+    let records = serde_json::to_string(&records)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS network_repo_pack_receipts (
+            context TEXT NOT NULL,
+            signer TEXT NOT NULL,
+            trust TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            records TEXT NOT NULL,
+            entries INTEGER NOT NULL,
+            PRIMARY KEY (context, signer)
+        )",
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO network_repo_pack_receipts
+         (context, signer, trust, digest, records, entries) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            context,
+            verified.signer_hex,
+            trust.policy_fingerprint(),
+            verified.digest_hex,
+            records,
+            verified.memories.len()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Returns the dedup count only while every applicable record is still
+/// active in this brain. Missing receipts, schema changes, and read errors
+/// are cache misses.
+pub fn network_repo_pack_receipt(
+    start: &Path,
+    context: &str,
+    trust: &TrustStore,
+    signer: &str,
+    digest: &str,
+) -> Option<usize> {
+    if !trust.trusts(signer, MountLevel::Repo) {
+        return None;
+    }
+    let (_, _, conn) = project::load_project_readonly(start).ok()?;
+    let scopes = kimetsu_core::memory::mount_stored_scopes(MountLevel::Repo);
+    let scopes = serde_json::to_string(scopes).ok()?;
+    conn.query_row(
+        "SELECT entries FROM network_repo_pack_receipts AS receipt
+         WHERE context = ?1 AND signer = ?2 AND trust = ?3 AND digest = ?4
+           AND NOT EXISTS (
+             SELECT 1 FROM json_each(receipt.records) AS record
+             WHERE NOT EXISTS (
+               SELECT 1 FROM memories
+               WHERE scope IN (SELECT value FROM json_each(?5))
+                 AND kind = json_extract(record.value, '$[0]')
+                 AND normalized_text = json_extract(record.value, '$[1]')
+                 AND invalidated_at IS NULL AND superseded_by IS NULL
+             )
+           )",
+        rusqlite::params![context, signer, trust.policy_fingerprint(), digest, scopes],
+        |row| row.get(0),
+    )
+    .ok()
 }
 
 #[cfg(test)]

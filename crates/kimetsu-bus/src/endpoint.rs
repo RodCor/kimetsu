@@ -456,6 +456,26 @@ impl BusEndpoint {
 
     /// Dial a roster member, verify, then [`kimetsu_brain::mount::import_signed_pack`].
     pub async fn request_pack(&self, request: PackRequest) -> Result<ImportSummary, String> {
+        self.request_pack_inner(request, None).await
+    }
+
+    /// Import a Repo announcement, reusing a receipt from this destination
+    /// only after checking current roster authorization.
+    pub async fn request_announced_repo_pack(
+        &self,
+        request: PackRequest,
+        announcement: &Announcement,
+    ) -> Result<ImportSummary, String> {
+        if request.destination != MountLevel::Repo
+            || announcement.digest != request.digest
+            || announcement.endpoint_id != request.peer.id.to_string()
+        {
+            return Err("announcement does not match the repo pack request".into());
+        }
+        self.request_pack_inner(request, Some(announcement)).await
+    }
+
+    fn check_pack_request(&self, request: &PackRequest) -> Result<(), String> {
         self.ensure_member(request.peer.id)?;
         {
             let roster = self.roster_state();
@@ -481,11 +501,63 @@ impl BusEndpoint {
         if !request.grants.can_write(request.destination) {
             return Err(format!("import requires write on {}", request.destination));
         }
-        let fetched = self.fetch_verified(request.peer, &request.digest).await?;
+        Ok(())
+    }
+
+    fn receipt_context(&self, peer: EndpointId, signer: &str) -> Option<String> {
+        let state = self.roster_state();
+        let local = self.inner.endpoint_id;
+        let roster = &state.roster;
+        (roster.may_use_mount(local, MountLevel::Repo)
+            && roster.may_use_mount(peer, MountLevel::Repo)
+            && roster.may_publish_signer(peer, signer))
+        .then(|| format!("{}:{local}:{peer}", roster.id()))
+    }
+
+    async fn request_pack_inner(
+        &self,
+        request: PackRequest,
+        announcement: Option<&Announcement>,
+    ) -> Result<ImportSummary, String> {
+        self.check_pack_request(&request)?;
+        let peer = request.peer.id;
+        if let Some(item) = announcement
+            && let Some(context) = self.receipt_context(peer, &item.signer)
+            && let Some(deduped) = kimetsu_brain::mount::network_repo_pack_receipt(
+                &request.brain,
+                &context,
+                &request.trust,
+                &item.signer,
+                &item.digest,
+            )
+            && self.receipt_context(peer, &item.signer).as_ref() == Some(&context)
+        {
+            return Ok(ImportSummary {
+                deduped,
+                ..ImportSummary::default()
+            });
+        }
+        let fetched = self
+            .fetch_verified(request.peer.clone(), &request.digest)
+            .await?;
+        self.check_pack_request(&request)?;
         // Signature and scope checks finish inside import_signed_pack, before SQL.
         #[cfg(test)]
         let _import_timer =
             pull_profile::Timer::start(|stages, elapsed| stages.signed_import = elapsed);
+        if announcement.is_some() {
+            let context = self
+                .receipt_context(peer, &fetched.signer_hex)
+                .ok_or("roster does not let the peer serve that repo pack signer")?;
+            return kimetsu_brain::mount::import_network_repo_pack(
+                &request.brain,
+                &request.grants,
+                &fetched.gzip,
+                &request.trust,
+                &context,
+            )
+            .map_err(|err| err.to_string());
+        }
         kimetsu_brain::mount::import_signed_pack(
             &request.brain,
             &request.grants,

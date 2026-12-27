@@ -201,6 +201,28 @@ struct TrustedSigner {
 }
 
 impl TrustStore {
+    pub fn policy_fingerprint(&self) -> String {
+        let mut entries: Vec<_> = self
+            .signers
+            .iter()
+            .flat_map(|signer| {
+                signer
+                    .mounts
+                    .iter()
+                    .map(|mount| (signer.public_key, mount.as_str()))
+            })
+            .collect();
+        entries.sort_unstable();
+        entries.dedup();
+        let mut hash = blake3::Hasher::new();
+        for (key, mount) in entries {
+            hash.update(&key);
+            hash.update(mount.as_bytes());
+            hash.update(&[0]);
+        }
+        hash.finalize().to_hex().to_string()
+    }
+
     pub fn empty() -> Self {
         Self {
             signers: Vec::new(),
