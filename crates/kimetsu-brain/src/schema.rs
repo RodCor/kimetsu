@@ -37,6 +37,12 @@ pub fn initialize(conn: &Connection) -> KimetsuResult<()> {
     create_baseline(conn)?;
     crate::migrate::run_migrations(conn)?;
 
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_memory_entities_posting
+             ON memory_entities(entity, memory_id);
+         DROP INDEX IF EXISTS idx_memory_entities_entity;",
+    )?;
+
     // T3c: the old brute-force `memory_vec` vec0 virtual table is gone (usearch
     // supersedes it). Best-effort drop to reclaim space in upgraded brains.
     //
@@ -844,6 +850,50 @@ mod tests {
             table_exists(&conn, "skill_proposals"),
             "skill_proposals table must exist after v6 migration"
         );
+    }
+
+    #[test]
+    fn initialize_replaces_entity_index_on_existing_brains_without_a_version_bump() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("brain.db");
+        let conn = Connection::open(&path).unwrap();
+        initialize(&conn).unwrap();
+        let version = migrate::current_version(&conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_memory_entities_posting;
+             CREATE INDEX idx_memory_entities_entity ON memory_entities(entity);
+             INSERT INTO memory_entities VALUES ('mem-1', 'memory', 'term');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = Connection::open(&path).unwrap();
+        initialize(&conn).unwrap();
+        assert_eq!(migrate::current_version(&conn).unwrap(), version);
+        let columns = conn
+            .prepare("PRAGMA index_info(idx_memory_entities_posting)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(2))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(columns, ["entity", "memory_id"]);
+        let posting: String = conn
+            .query_row(
+                "SELECT memory_id FROM memory_entities WHERE entity = 'memory'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(posting, "mem-1");
+        let old_index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_memory_entities_entity'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_index_count, 0);
     }
 
     // ------------------------------------------------------------------
