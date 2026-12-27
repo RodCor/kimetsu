@@ -40,7 +40,8 @@ pub fn initialize(conn: &Connection) -> KimetsuResult<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_memory_entities_posting
              ON memory_entities(entity, memory_id);
-         DROP INDEX IF EXISTS idx_memory_entities_entity;",
+         DROP INDEX IF EXISTS idx_memory_entities_entity;
+         DROP INDEX IF EXISTS idx_memory_edges_src;",
     )?;
 
     // T3c: the old brute-force `memory_vec` vec0 virtual table is gone (usearch
@@ -850,6 +851,46 @@ mod tests {
             table_exists(&conn, "skill_proposals"),
             "skill_proposals table must exist after v6 migration"
         );
+    }
+
+    #[test]
+    fn initialize_drops_redundant_source_index_without_changing_edges() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE INDEX idx_memory_edges_src ON memory_edges(src_id, edge_type);
+             INSERT INTO memory_edges VALUES ('source', 'dest', 'relates_to', 'now');",
+        )
+        .unwrap();
+
+        initialize(&conn).unwrap();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT dst_id FROM memory_edges WHERE src_id = 'source'",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("COVERING INDEX sqlite_autoindex_memory_edges_1"),
+            "{plan}"
+        );
+        let edge: (String, String, String) = conn
+            .query_row(
+                "SELECT src_id, dst_id, edge_type FROM memory_edges",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(edge, ("source".into(), "dest".into(), "relates_to".into()));
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_memory_edges_src'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 0);
     }
 
     #[test]
