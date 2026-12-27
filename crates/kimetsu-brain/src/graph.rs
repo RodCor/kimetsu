@@ -250,7 +250,7 @@ pub fn build_relates_to_edges(
 /// new memory to half the corpus — so the incremental path asks for two.
 pub const INCREMENTAL_MIN_SHARED_ENTITIES: usize = 2;
 
-const FULL_OVERLAP_PROBE_LIMIT: i64 = 256;
+const FULL_OVERLAP_PROBE_LIMIT: i64 = 32;
 
 /// Replace the entity rows for one memory. Pure projection of `text`, so it is
 /// safe to call on every accept, merge and rebuild.
@@ -335,33 +335,27 @@ fn full_overlap_neighbours(
     cap: i64,
 ) -> KimetsuResult<Vec<String>> {
     // A perfect match must appear in every posting list. Probe a bounded
-    // prefix of the shortest sampled list in the same order as the rank tie-break.
+    // prefix of one list in the same order as the rank tie-break.
     let mut stmt = conn.prepare_cached(
         "WITH mine AS (
              SELECT entity FROM memory_entities WHERE memory_id = ?1
-         ), anchor AS (
-             SELECT mine.entity FROM mine
-             ORDER BY (SELECT COUNT(*) FROM (
-                 SELECT 1 FROM memory_entities WHERE entity = mine.entity LIMIT ?4
-             )), mine.entity
-             LIMIT 1
          ), candidates AS (
              SELECT memory_id FROM memory_entities
-             WHERE entity = (SELECT entity FROM anchor)
+             WHERE entity = (SELECT entity FROM mine ORDER BY entity LIMIT 1)
                AND memory_id != ?1
                AND (SELECT COUNT(*) FROM mine) >= ?2
              ORDER BY memory_id LIMIT ?4
          )
          SELECT candidate.memory_id FROM candidates AS candidate
-         WHERE EXISTS (
-             SELECT 1 FROM memories AS m WHERE m.memory_id = candidate.memory_id
-               AND m.invalidated_at IS NULL AND m.superseded_by IS NULL
-         )
-           AND NOT EXISTS (
+         WHERE NOT EXISTS (
                SELECT 1 FROM mine WHERE NOT EXISTS (
                    SELECT 1 FROM memory_entities AS overlap
                    WHERE overlap.memory_id = candidate.memory_id AND overlap.entity = mine.entity
                )
+           )
+           AND EXISTS (
+             SELECT 1 FROM memories AS m WHERE m.memory_id = candidate.memory_id
+               AND m.invalidated_at IS NULL AND m.superseded_by IS NULL
            )
          ORDER BY candidate.memory_id LIMIT ?3",
     )?;
