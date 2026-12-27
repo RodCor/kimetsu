@@ -106,15 +106,17 @@ fn incremental_edges_match_main_on_pull_fixtures() {
         let mut reference = conn
             .prepare(
                 "SELECT other.memory_id, COUNT(*) AS shared
-                 FROM memory_entities AS mine
-                 JOIN memory_entities AS other
-                   ON other.entity = mine.entity AND other.memory_id != mine.memory_id
-                 JOIN memories AS m ON m.memory_id = other.memory_id
-                 WHERE mine.memory_id = ?1
-                   AND m.invalidated_at IS NULL
-                   AND m.superseded_by IS NULL
+                 FROM memory_entities AS other
+                 WHERE other.entity IN (SELECT entity FROM memory_entities WHERE memory_id = ?1)
+                   AND other.memory_id != ?1
                  GROUP BY other.memory_id
                  HAVING shared >= 2
+                   AND EXISTS (
+                       SELECT 1 FROM memories AS m
+                       WHERE m.memory_id = other.memory_id
+                         AND m.invalidated_at IS NULL
+                         AND m.superseded_by IS NULL
+                   )
                  ORDER BY shared DESC, other.memory_id ASC
                  LIMIT ?2",
             )
@@ -134,7 +136,7 @@ fn incremental_edges_match_main_on_pull_fixtures() {
             .unwrap();
             graph::project_entities(&conn, &id, &text).unwrap();
 
-            for cap in [0, 1, FACTS] {
+            for cap in [0, 1, 16, FACTS, usize::MAX] {
                 let limit = if cap == 0 {
                     graph::DEFAULT_MAX_FAN_OUT
                 } else {

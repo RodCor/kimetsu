@@ -250,6 +250,8 @@ pub fn build_relates_to_edges(
 /// new memory to half the corpus — so the incremental path asks for two.
 pub const INCREMENTAL_MIN_SHARED_ENTITIES: usize = 2;
 
+const FULL_OVERLAP_PROBE_LIMIT: i64 = 32;
+
 /// Replace the entity rows for one memory. Pure projection of `text`, so it is
 /// safe to call on every accept, merge and rebuild.
 pub fn project_entities(conn: &Connection, memory_id: &str, text: &str) -> KimetsuResult<usize> {
@@ -299,8 +301,79 @@ pub fn incremental_edges_for_memory(
         DEFAULT_MAX_FAN_OUT
     } else {
         max_fan_out
-    };
+    } as i64;
 
+    let mut neighbours = Vec::new();
+    if (1..=FULL_OVERLAP_PROBE_LIMIT).contains(&cap) {
+        neighbours = full_overlap_neighbours(conn, memory_id, cap)?;
+    }
+    // Only a full page of maximum-overlap matches can bypass ranking.
+    if neighbours.len() as i64 != cap {
+        neighbours = ranked_neighbours(conn, memory_id, cap)?;
+    }
+
+    Ok(neighbours
+        .into_iter()
+        .map(|other| {
+            let (src_id, dst_id) = if memory_id < other.as_str() {
+                (memory_id.to_string(), other)
+            } else {
+                (other, memory_id.to_string())
+            };
+            EdgeProposal {
+                src_id,
+                dst_id,
+                edge_type: RELATES_TO.to_string(),
+            }
+        })
+        .collect())
+}
+
+fn full_overlap_neighbours(
+    conn: &Connection,
+    memory_id: &str,
+    cap: i64,
+) -> KimetsuResult<Vec<String>> {
+    // A perfect match must appear in every posting list. Probe a bounded
+    // prefix of one list in the same order as the rank tie-break.
+    let mut stmt = conn.prepare_cached(
+        "WITH mine AS (
+             SELECT entity FROM memory_entities WHERE memory_id = ?1
+         ), candidates AS (
+             SELECT memory_id FROM memory_entities
+             WHERE entity = (SELECT entity FROM mine ORDER BY entity LIMIT 1)
+               AND memory_id != ?1
+               AND (SELECT COUNT(*) FROM mine) >= ?2
+             ORDER BY memory_id LIMIT ?4
+         )
+         SELECT candidate.memory_id FROM candidates AS candidate
+         WHERE NOT EXISTS (
+               SELECT 1 FROM mine WHERE NOT EXISTS (
+                   SELECT 1 FROM memory_entities AS overlap
+                   WHERE overlap.memory_id = candidate.memory_id AND overlap.entity = mine.entity
+               )
+           )
+           AND EXISTS (
+             SELECT 1 FROM memories AS m WHERE m.memory_id = candidate.memory_id
+               AND m.invalidated_at IS NULL AND m.superseded_by IS NULL
+           )
+         ORDER BY candidate.memory_id LIMIT ?3",
+    )?;
+    let neighbours = stmt
+        .query_map(
+            rusqlite::params![
+                memory_id,
+                INCREMENTAL_MIN_SHARED_ENTITIES as i64,
+                cap,
+                FULL_OVERLAP_PROBE_LIMIT
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    Ok(neighbours)
+}
+
+fn ranked_neighbours(conn: &Connection, memory_id: &str, cap: i64) -> KimetsuResult<Vec<String>> {
     // Group matching entities before checking whether the memory is active,
     // so a candidate's state is looked up once, not once per shared entity.
     let mut stmt = conn.prepare_cached(
@@ -321,30 +394,12 @@ pub fn incremental_edges_for_memory(
     )?;
     let neighbours = stmt
         .query_map(
-            rusqlite::params![
-                memory_id,
-                INCREMENTAL_MIN_SHARED_ENTITIES as i64,
-                cap as i64
-            ],
-            |row| row.get::<_, String>(0),
+            rusqlite::params![memory_id, INCREMENTAL_MIN_SHARED_ENTITIES as i64, cap],
+            |row| row.get(0),
         )?
         .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(neighbours
-        .into_iter()
-        .map(|other| {
-            let (src_id, dst_id) = if memory_id < other.as_str() {
-                (memory_id.to_string(), other)
-            } else {
-                (other, memory_id.to_string())
-            };
-            EdgeProposal {
-                src_id,
-                dst_id,
-                edge_type: RELATES_TO.to_string(),
-            }
-        })
-        .collect())
+    Ok(neighbours)
 }
 
 /// Rebuild `memory_entities` for every active memory. Used by
@@ -592,6 +647,36 @@ mod tests {
         assert!(
             edges.is_empty(),
             "an invalidated memory is not a reachable destination: {edges:?}"
+        );
+    }
+
+    #[test]
+    fn incremental_edges_rank_matches_beyond_the_probe_prefix() {
+        let conn = make_conn();
+        for i in 0..FULL_OVERLAP_PROBE_LIMIT {
+            for (prefix, text) in [("a", "alpha bravo"), ("b", "charlie delta")] {
+                let id = format!("{prefix}-{i:03}");
+                insert_active_memory(&conn, &id, text);
+                project_entities(&conn, &id, text).unwrap();
+            }
+        }
+        let text = "alpha bravo charlie";
+        for id in ["c-1", "c-2", "target"] {
+            insert_active_memory(&conn, id, text);
+            project_entities(&conn, id, text).unwrap();
+        }
+        assert!(
+            full_overlap_neighbours(&conn, "target", 2)
+                .unwrap()
+                .is_empty()
+        );
+        let edges = incremental_edges_for_memory(&conn, "target", 2).unwrap();
+        assert_eq!(
+            edges
+                .iter()
+                .map(|edge| edge.src_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c-1", "c-2"],
         );
     }
 
