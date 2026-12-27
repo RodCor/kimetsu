@@ -363,6 +363,7 @@ pub fn import_signed_pack(
 
 /// Import a verified Network delivery, allowing a future Repo pull to reuse
 /// the result for this peer and roster.
+/// The receipt context is `roster_id:local_endpoint:peer_endpoint`.
 pub fn import_network_repo_pack(
     start: &Path,
     grants: &MountGrants,
@@ -481,19 +482,30 @@ fn store_repo_pack_receipt(
             PRIMARY KEY (context, signer)
         )",
     )?;
-    conn.execute(
-        "INSERT OR REPLACE INTO network_repo_pack_receipts
-         (context, signer, trust, digest, records, entries) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![
-            context,
-            verified.signer_hex,
-            trust.policy_fingerprint(),
-            verified.digest_hex,
-            records,
-            verified.memories.len()
-        ],
-    )?;
-    Ok(())
+    let trust = trust.policy_fingerprint();
+    crate::projector::with_write_txn(conn, |conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO network_repo_pack_receipts
+             (context, signer, trust, digest, records, entries) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                context,
+                verified.signer_hex,
+                trust,
+                verified.digest_hex,
+                records,
+                verified.memories.len()
+            ],
+        )?;
+        if let Some((_, endpoints)) = context.split_once(':') {
+            conn.execute(
+                "DELETE FROM network_repo_pack_receipts
+                 WHERE signer = ?1 AND context <> ?2 AND instr(context, ':') > 0
+                   AND substr(context, instr(context, ':') + 1) = ?3",
+                rusqlite::params![verified.signer_hex, context, endpoints],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Returns the dedup count only while every applicable record is still

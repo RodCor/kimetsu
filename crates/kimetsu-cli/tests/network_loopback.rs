@@ -889,6 +889,52 @@ fn repo_pack_receipts_follow_the_destination_and_trust_policy() {
 }
 
 #[test]
+fn repo_pack_receipt_replaces_the_previous_roster_generation() {
+    let network = TestNetwork::new();
+    let receiver = network.join("receiver");
+    record(
+        &network.alice.workspace,
+        "Birch markers identify the north trail",
+    );
+    let share = network.alice.share();
+    let first = json_output(receiver.request(&receiver.workspace, &[&share.peer], false));
+    assert_eq!(first["imported"], 1);
+    let (_, _, conn) = project::load_project_readonly(&receiver.workspace).unwrap();
+    let receipts = || {
+        let mut stmt = conn
+            .prepare(
+                "SELECT context, digest, length(CAST(records AS BLOB))
+                      FROM network_repo_pack_receipts ORDER BY context",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, usize>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let original = receipts();
+    assert_eq!(original.len(), 1);
+    drop(share);
+    fs::remove_file(network.alice.state.join("ready.json")).unwrap();
+    let _member = network.join("new-member");
+    let share = network.alice.share();
+    let second = json_output(receiver.request(&receiver.workspace, &[&share.peer], false));
+    assert_eq!(second["digest"], first["digest"]);
+    assert_eq!(second["deduped"], 1);
+    let updated = receipts();
+    assert_eq!(updated.len(), 1, "{updated:?}");
+    assert_ne!(updated[0].0, original[0].0);
+    assert_eq!(updated[0].1, original[0].1);
+    assert_eq!(updated[0].2, original[0].2);
+}
+
+#[test]
 fn live_share_refreshes_after_recording_a_repo_fact() {
     let network = TestNetwork::new();
     let receiver = network.join("receiver");
