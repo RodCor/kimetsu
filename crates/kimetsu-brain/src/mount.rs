@@ -518,7 +518,7 @@ pub fn network_repo_pack_receipt(
            AND NOT EXISTS (
              SELECT 1 FROM json_each(receipt.records) AS record
              WHERE NOT EXISTS (
-               SELECT 1 FROM memories
+               SELECT 1 FROM memories INDEXED BY idx_memories_scope_kind_norm
                WHERE scope IN (SELECT value FROM json_each(?5))
                  AND kind = json_extract(record.value, '$[0]')
                  AND normalized_text = json_extract(record.value, '$[1]')
