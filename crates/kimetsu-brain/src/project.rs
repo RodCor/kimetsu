@@ -1011,7 +1011,19 @@ fn add_memory_inner(
         }),
     );
 
-    projector::apply_events(conn, &[started, accepted, finished])?;
+    let mut existing = None;
+    projector::with_write_txn(conn, |conn| {
+        existing = duplicate_on_mount(conn, scope, &kind, &normalized)?;
+        if existing.is_none() {
+            for event in [&started, &accepted, &finished] {
+                projector::apply_event(conn, event)?;
+            }
+        }
+        Ok(())
+    })?;
+    if let Some(existing_id) = existing {
+        return Ok((existing_id, false));
+    }
 
     // v0.4.2: post-projection embedding write. v0.4.3 wired the
     // default embedder behind a feature flag — see
@@ -4587,6 +4599,70 @@ max_total_cost_usd = 250.0
 
             fs::remove_dir_all(root).expect("cleanup");
         });
+    }
+
+    #[test]
+    fn accepted_memory_rechecks_dedup_after_waiting_for_a_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static WAITING: AtomicBool = AtomicBool::new(false);
+        let root = tempfile::tempdir().unwrap();
+        init_project_at_root(root.path(), false).unwrap();
+        let (_, _, first) = load_project_at_root(root.path()).unwrap();
+        let (paths, config, mut second) = load_project_at_root(root.path()).unwrap();
+        second
+            .busy_handler(Some(|attempt| {
+                WAITING.store(true, Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                attempt < 5_000
+            }))
+            .unwrap();
+        let text = "North trail opens in May";
+
+        first.execute_batch("BEGIN IMMEDIATE").unwrap();
+        projector::apply_event(
+            &first,
+            &Event::new(
+                RunId::new(),
+                "memory.accepted",
+                serde_json::json!({
+                    "memory_id": "winner",
+                    "scope": "repo",
+                    "kind": "fact",
+                    "text": text,
+                    "normalized_text": normalize_memory_text(text),
+                }),
+            ),
+        )
+        .unwrap();
+        let result = std::thread::scope(|threads| {
+            let losing_writer = threads.spawn(move || {
+                add_memory_inner(
+                    &second,
+                    &paths,
+                    &config,
+                    MemoryScope::Repo,
+                    MemoryKind::Fact,
+                    text,
+                    None,
+                    None,
+                    None,
+                    &embeddings::NoopEmbedder,
+                )
+            });
+            let start = std::time::Instant::now();
+            while !WAITING.load(Ordering::Acquire) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            first.execute_batch("COMMIT").unwrap();
+            losing_writer.join().unwrap().unwrap()
+        });
+        assert_eq!(result, ("winner".into(), false));
+        let count: i64 = first
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     /// W1.4: dedup hit (second identical add_memory call) creates no orphan run dir.
