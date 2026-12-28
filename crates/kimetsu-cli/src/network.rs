@@ -1445,7 +1445,10 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
     let mut file = options
         .open(&tmp)
         .map_err(|err| format!("{}: {err}", tmp.display()))?;
-    let written = file.write_all(body);
+    let written = file
+        .write_all(body)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
     drop(file);
     let result = written.and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
@@ -1607,25 +1610,7 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
         tighten(parent.to_path_buf())?;
     }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|err| format!("{}: {err}", path.display()))?;
-        file.write_all(bytes)
-            .map_err(|err| format!("{}: {err}", path.display()))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, bytes).map_err(|err| format!("{}: {err}", path.display()))
-    }
+    write_atomic(path, bytes)
 }
 
 fn tighten(path: PathBuf) -> Result<(), String> {
@@ -1935,6 +1920,30 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn secret_file_replacement_preserves_permissions_and_cleans_up_failed_writes() {
+        let root = temp_dir("atomic-write");
+        let target = root.join("state.json");
+        write_secret_file(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        write_secret_file(&target, b"").unwrap();
+        assert!(fs::read(&target).unwrap().is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let directory = root.join("existing-dir");
+        fs::create_dir(&directory).unwrap();
+        assert!(write_secret_file(&directory, b"replacement").is_err());
+        assert!(directory.is_dir());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
