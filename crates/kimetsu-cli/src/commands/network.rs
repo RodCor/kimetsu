@@ -31,7 +31,8 @@ fn disabled(command: NetworkCommand) -> KimetsuResult<()> {
         | NetworkCommand::Leave(_)
         | NetworkCommand::Share(_)
         | NetworkCommand::Sync(_)
-        | NetworkCommand::Request(_) => {
+        | NetworkCommand::Request(_)
+        | NetworkCommand::Conflicts(_) => {
             Err("This build of kimetsu does not include the peer network. \
              Release and npm builds do. Nothing is listening."
                 .into())

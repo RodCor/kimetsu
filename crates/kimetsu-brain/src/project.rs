@@ -5668,6 +5668,7 @@ max_total_cost_usd = 250.0
         let pack = PackRef {
             name: Some("community-rust".to_string()),
             version: Some("1.2.0".to_string()),
+            ..PackRef::default()
         };
         (pack, entries)
     }
