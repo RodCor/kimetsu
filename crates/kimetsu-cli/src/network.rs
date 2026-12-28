@@ -1,8 +1,8 @@
 //! User-facing session for the memory bus.
 //!
 //! Invite, join, status, and leave touch only files. [`open_endpoint`] is the
-//! only call to [`kimetsu_bus::BusEndpoint::bind`], and only `share` and
-//! `request` use it. Relays and port mapping stay off unless opted in.
+//! only call to [`kimetsu_bus::BusEndpoint::bind`], and only `share`,
+//! `request`, and `sync` use it. Relays and port mapping stay off unless opted in.
 
 use std::collections::HashSet;
 use std::fs;
@@ -29,6 +29,8 @@ use crate::{
     NetworkCommand, NetworkInviteArgs, NetworkJoinArgs, NetworkRequestArgs, NetworkShareArgs,
     NetworkStateArgs, NetworkStatusArgs,
 };
+
+mod sync;
 
 /// How many times this process has bound a bus socket. Membership commands
 /// leave it unchanged.
@@ -176,6 +178,7 @@ pub(crate) fn run(command: NetworkCommand) -> Result<(), String> {
         NetworkCommand::Status(args) => cmd_status(args),
         NetworkCommand::Leave(args) => cmd_leave(args),
         NetworkCommand::Share(args) => cmd_share(args),
+        NetworkCommand::Sync(args) => sync::run(args),
         NetworkCommand::Request(args) => cmd_request(args),
     }
 }
@@ -187,7 +190,7 @@ pub(crate) fn mcp_tools() -> Vec<kimetsu_chat::mcp_server::McpToolExtension> {
             writes: false,
             definition: json!({
                 "name": "kimetsu_network_status",
-                "description": "Whether this machine has joined a Kimetsu peer network. Does not listen, discover peers, or contact a relay. Sharing stays a terminal command: kimetsu network share.",
+                "description": "Local network membership and the workspace's last automatic sync results. Does not listen, discover peers, or contact a relay.",
                 "inputSchema": { "type": "object", "properties": {} }
             }),
             call: mcp_status,
@@ -216,9 +219,10 @@ pub(crate) fn mcp_tools() -> Vec<kimetsu_chat::mcp_server::McpToolExtension> {
     ]
 }
 
-fn mcp_status(_workspace: &Path, _arguments: &Value) -> Result<Value, String> {
+fn mcp_status(workspace: &Path, _arguments: &Value) -> Result<Value, String> {
     let dir = state_dir(None)?;
-    Ok(status_json(&status_of(&dir)?))
+    let report = status_of(&dir)?;
+    Ok(workspace_status_json(&report, workspace))
 }
 
 fn mcp_request(workspace: &Path, arguments: &Value) -> Result<Value, String> {
@@ -393,17 +397,23 @@ fn hidden_join_input_unavailable(err: &io::Error) -> bool {
 fn cmd_status(args: NetworkStatusArgs) -> Result<(), String> {
     let dir = state_dir(args.state_dir.as_deref())?;
     let report = status_of(&dir)?;
+    let workspace = args.workspace.as_deref().unwrap_or_else(|| Path::new("."));
     if args.json {
-        println!("{}", status_json(&report));
+        println!("{}", workspace_status_json(&report, workspace));
     } else if report.joined {
         println!(
-            "Peer network: joined \"{}\" ({}). Nothing is listening.",
+            "Peer network: joined \"{}\" ({}). This command does not use the network.",
             report.group.as_deref().unwrap_or("network"),
             report.role.as_deref().unwrap_or("member"),
         );
         println!(
             "Run `kimetsu network share` to send repo memories, or `kimetsu network request` to fetch them."
         );
+        if let Some(sync) = sync::status(workspace, report.endpoint_id.as_deref()) {
+            sync.print();
+        } else {
+            println!("No workspace sync history. Run `kimetsu network sync` to opt in.");
+        }
     } else {
         println!("Peer network: not joined. Nothing is listening.");
         println!(
@@ -1010,37 +1020,64 @@ async fn request_many(
     destination: &PullDestination<'_>,
 ) -> (BusEndpoint, Vec<PeerResult>) {
     let endpoint = Arc::new(endpoint);
-    let mut tasks = tokio::task::JoinSet::new();
-    for (index, target) in targets.iter().cloned().enumerate() {
-        let endpoint = Arc::clone(&endpoint);
-        tasks.spawn(async move { (index, exchange_announcements(&endpoint, &target).await) });
-    }
-
     let mut results: Vec<_> = targets.iter().map(|_| None).collect();
-    while let Some(task) = tasks.join_next().await {
-        if let Ok((index, announcements)) = task {
-            results[index] = Some(
-                destination
-                    .import_peer(&endpoint, &targets[index], announcements, true)
-                    .await,
-            );
-        }
-    }
-    let results = results
-        .into_iter()
-        .zip(&targets)
-        .map(|(result, target)| {
-            result.unwrap_or_else(|| {
-                let mut peer = PeerResult::new(target);
-                peer.fail("announcement task did not finish".into());
-                peer
-            })
-        })
-        .collect();
+    let _: Result<(), std::convert::Infallible> = pull_batch(
+        &endpoint,
+        &targets,
+        destination,
+        PEER_TIMEOUT,
+        |index, result| {
+            results[index] = Some(result);
+            Ok(())
+        },
+    )
+    .await;
     (
         Arc::into_inner(endpoint).expect("all announcement tasks have joined"),
-        results,
+        results
+            .into_iter()
+            .zip(&targets)
+            .map(|(result, target)| {
+                result.unwrap_or_else(|| {
+                    let mut peer = PeerResult::new(target);
+                    peer.fail("announcement task did not finish".into());
+                    peer
+                })
+            })
+            .collect(),
     )
+}
+
+async fn pull_batch<E>(
+    endpoint: &Arc<BusEndpoint>,
+    targets: &[EndpointAddr],
+    destination: &PullDestination<'_>,
+    contact_timeout: Duration,
+    mut complete: impl FnMut(usize, PeerResult) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, target) in targets.iter().cloned().enumerate() {
+        let endpoint = Arc::clone(endpoint);
+        tasks.spawn(async move {
+            let announcements =
+                tokio::time::timeout(contact_timeout, endpoint.exchange_announcements(target))
+                    .await
+                    .unwrap_or_else(|_| Err("timed out contacting that peer".into()));
+            (index, announcements)
+        });
+    }
+
+    while let Some(task) = tasks.join_next().await {
+        if let Ok((index, announcements)) = task {
+            complete(
+                index,
+                destination
+                    .import_peer(endpoint, &targets[index], announcements, true)
+                    .await,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn repo_only(scopes: &[String]) -> bool {
@@ -1211,8 +1248,6 @@ fn dial_socket(endpoint: &BusEndpoint) -> Result<SocketAddr, String> {
 }
 
 fn write_ready(path: &Path, info: &ShareInfo, relays: &[RelayUrl]) -> Result<(), String> {
-    use std::io::Write;
-
     let mut ready = json!({
         "endpoint_id": info.endpoint_id,
         "dial": info.dial,
@@ -1224,16 +1259,24 @@ fn write_ready(path: &Path, info: &ShareInfo, relays: &[RelayUrl]) -> Result<(),
         ready["relays"] = json!(relays);
     }
     let body = serde_json::to_vec_pretty(&ready).map_err(|err| err.to_string())?;
-    let parent = path
+    if let Some(parent) = path
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    if let Some(parent) = parent {
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
         tighten(parent.to_path_buf())?;
     }
-    let tmp = parent
+    write_atomic(path, &body)
+}
+
+fn write_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let tmp = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-        .join(format!(".kimetsu-ready-{}.tmp", ulid::Ulid::new()));
+        .join(format!(".kimetsu-network-{}.tmp", ulid::Ulid::new()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1244,7 +1287,7 @@ fn write_ready(path: &Path, info: &ShareInfo, relays: &[RelayUrl]) -> Result<(),
     let mut file = options
         .open(&tmp)
         .map_err(|err| format!("{}: {err}", tmp.display()))?;
-    let written = file.write_all(&body);
+    let written = file.write_all(body);
     drop(file);
     let result = written.and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
@@ -1478,6 +1521,12 @@ fn status_json(report: &StatusReport) -> Value {
         "generation": report.generation,
         "endpoint_id": report.endpoint_id,
     })
+}
+
+fn workspace_status_json(report: &StatusReport, workspace: &Path) -> Value {
+    let mut status = status_json(report);
+    status["workspace_sync"] = json!(sync::status(workspace, report.endpoint_id.as_deref()));
+    status
 }
 
 fn request_json(info: &RequestInfo) -> Value {
