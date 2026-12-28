@@ -64,6 +64,7 @@ pub struct ProjectConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkSection {
     /// None shares with all roster members; an empty list shares with nobody.
     #[serde(default)]
@@ -2484,6 +2485,19 @@ max_total_cost_usd = 250.0
             reloaded.sync.machine_id, "my-laptop-01",
             "sync.machine_id must round-trip"
         );
+    }
+
+    #[test]
+    fn network_config_rejects_unknown_recipient_keys() {
+        let default = ProjectConfig::default_for_project("demo")
+            .to_toml()
+            .unwrap();
+        let err = ProjectConfig::from_toml(&format!(
+            "{default}\n[network]\nrecipient = [\"peer-one\"]\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field `recipient`"), "{err}");
     }
 
     #[test]
