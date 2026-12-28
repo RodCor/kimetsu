@@ -114,6 +114,19 @@ struct RosterState {
     path: Option<PathBuf>,
 }
 
+impl RosterState {
+    fn reload_saved_roster(&mut self) {
+        if let Some(path) = &self.path
+            && let Ok(raw) = std::fs::read_to_string(path)
+            && raw != self.roster.document()
+            && let Ok(saved) = SignedRoster::open(&raw, self.roster.admin_hex())
+            && matches!(self.roster.compare(&saved), RosterSupersede::IncomingWins)
+        {
+            self.roster = saved;
+        }
+    }
+}
+
 struct Inner {
     roster: Mutex<RosterState>,
     packs: Mutex<BTreeMap<String, StagedPack>>,
@@ -897,14 +910,7 @@ impl Handler {
 
     fn reload_saved_roster(&self) -> Result<(), ServeClass> {
         let mut state = self.inner.roster.lock().map_err(|_| ServeClass::Done)?;
-        if let Some(path) = &state.path
-            && let Ok(raw) = std::fs::read_to_string(path)
-            && raw != state.roster.document()
-            && let Ok(saved) = SignedRoster::open(&raw, state.roster.admin_hex())
-            && matches!(state.roster.compare(&saved), RosterSupersede::IncomingWins)
-        {
-            state.roster = saved;
-        }
+        state.reload_saved_roster();
         if !state.roster.allows(self.inner.endpoint_id) {
             return Err(ServeClass::NonMember);
         }
@@ -1137,6 +1143,7 @@ enum ApplyRoster {
 
 fn apply_signed_roster(state: &mut RosterState, json: &str) -> Result<ApplyRoster, String> {
     let incoming = SignedRoster::open(json, state.roster.admin_hex())?;
+    state.reload_saved_roster();
     match state.roster.compare(&incoming) {
         RosterSupersede::ForeignGroup => Ok(ApplyRoster::Foreign),
         RosterSupersede::Conflict => Ok(ApplyRoster::Conflict),
@@ -1171,7 +1178,49 @@ mod pull_profile;
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-    use super::{advertise_socket, dialable};
+    use super::{ApplyRoster, RosterState, advertise_socket, apply_signed_roster, dialable};
+
+    #[test]
+    fn roster_exchange_keeps_a_newer_removal_saved_after_the_handshake_started() {
+        use crate::roster::{RosterAdmin, RosterEndpoint, SignedRoster};
+        use iroh::SecretKey;
+        use kimetsu_core::memory::MountLevel;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("roster.json");
+        let admin = RosterAdmin::generate().unwrap();
+        let entry = || {
+            RosterEndpoint::new(
+                SecretKey::generate().public(),
+                &[MountLevel::Repo],
+                None::<&str>,
+            )
+            .unwrap()
+        };
+        let founder = entry();
+        let member = entry();
+        let member_id = member.endpoint_id;
+        let base = SignedRoster::open(
+            &admin.sign("lab", &[founder, member]).unwrap(),
+            &admin.public_key_hex(),
+        )
+        .unwrap();
+        let invitation = admin.invite(&base, entry()).unwrap();
+        let invited = SignedRoster::open(&invitation, &admin.public_key_hex()).unwrap();
+        let removal = admin.remove(&invited, member_id).unwrap();
+        let mut state = RosterState {
+            roster: base,
+            path: Some(path.clone()),
+        };
+        std::fs::write(&path, &removal).unwrap();
+
+        let result = apply_signed_roster(&mut state, &invitation).unwrap();
+
+        assert!(matches!(result, ApplyRoster::Kept));
+        assert_eq!(state.roster.document(), removal);
+        assert!(!state.roster.allows(member_id));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), removal);
+    }
 
     #[test]
     fn unspecified_ipv4_is_dialed_as_loopback() {
