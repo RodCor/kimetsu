@@ -2,8 +2,7 @@
 //!
 //! Invite, join, status, and leave touch only files. [`open_endpoint`] is the
 //! only call to [`kimetsu_bus::BusEndpoint::bind`], and only `share`,
-//! `request`, and `sync` use it. The relay stays disabled. Port mapping stays off unless
-//! the command was passed `--map-ports`.
+//! `request`, and `sync` use it. Relays and port mapping stay off unless opted in.
 
 use std::collections::HashSet;
 use std::fs;
@@ -20,8 +19,8 @@ use kimetsu_brain::packs::ImportSummary;
 use kimetsu_brain::signed_pack::{PackManifest, PackSigner, TrustStore};
 use kimetsu_brain::sync::{SyncConflict, list_sync_conflicts};
 use kimetsu_bus::{
-    Announcement, BusEndpoint, BusRelay, EndpointAddr, EndpointConfig, PackRequest, RosterAdmin,
-    RosterEndpoint, SignedRoster,
+    Announcement, BusEndpoint, BusRelay, EndpointAddr, EndpointConfig, EndpointId, PackRequest,
+    RelayUrl, RosterAdmin, RosterEndpoint, SignedRoster,
 };
 use kimetsu_core::memory::MountLevel;
 use kimetsu_sdk::MountGrants;
@@ -154,6 +153,17 @@ struct SessionOpts {
     bind: Option<SocketAddrV4>,
     mdns: bool,
     map_ports: bool,
+    relays: Vec<RelayUrl>,
+}
+
+impl SessionOpts {
+    fn relay_mode(&self) -> BusRelay {
+        if self.relays.is_empty() {
+            BusRelay::Disabled
+        } else {
+            BusRelay::Custom(self.relays.iter().cloned().collect())
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -218,8 +228,10 @@ pub(crate) fn mcp_tools() -> Vec<kimetsu_chat::mcp_server::McpToolExtension> {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "peer": { "type": "string", "description": "endpoint-id@host:port from kimetsu network share" },
-                        "peers": { "type": "array", "items": { "type": "string" }, "description": "List of endpoint-id@host:port values from kimetsu network share" },
+                        "peer": { "type": "string", "description": "endpoint-id@host:port from kimetsu network share (or endpoint-id when a relay is configured)" },
+                        "peers": { "type": "array", "items": { "type": "string" }, "description": "List of peers in the same format as peer" },
+                        "relay": { "type": "string", "description": "Operator-managed HTTP(S) relay URL for cross-subnet connections. Off by default." },
+                        "relays": { "type": "array", "items": { "type": "string" }, "description": "List of operator-managed HTTP(S) relay URLs." },
                         "all_peers": { "type": "boolean", "description": "Pull from all eligible peers and report each result. Default false." },
                         "discover": { "type": "boolean", "description": "Look for roster peers on the local network. Default false." },
                         "map_ports": { "type": "boolean", "description": "Ask the router to open a UDP port. Default false." }
@@ -280,7 +292,8 @@ fn mcp_request(workspace: &Path, arguments: &Value) -> Result<Value, String> {
         .get("map_ports")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if peers.is_empty() && !discover {
+    let relays = mcp_relays(arguments)?;
+    if peers.is_empty() && !discover && relays.is_empty() {
         return Err(
             "pass peer (endpoint-id@host:port) or discover:true. Nothing was contacted.".into(),
         );
@@ -298,9 +311,30 @@ fn mcp_request(workspace: &Path, arguments: &Value) -> Result<Value, String> {
             bind: None,
             mdns: discover,
             map_ports,
+            relays,
         },
     ))?;
     Ok(request_json(&info))
+}
+
+fn mcp_relays(arguments: &Value) -> Result<Vec<RelayUrl>, String> {
+    let mut relays = Vec::new();
+    if let Some(value) = arguments.get("relay") {
+        relays.push(parse_relay_url(
+            value.as_str().ok_or("relay must be a string")?,
+        )?);
+    }
+    if let Some(value) = arguments.get("relays") {
+        for value in value
+            .as_array()
+            .ok_or("relays must be an array of strings")?
+        {
+            relays.push(parse_relay_url(
+                value.as_str().ok_or("relays must be an array of strings")?,
+            )?);
+        }
+    }
+    Ok(relays)
 }
 
 fn cmd_invite(args: NetworkInviteArgs) -> Result<(), String> {
@@ -438,7 +472,12 @@ fn cmd_leave(args: NetworkStateArgs) -> Result<(), String> {
 fn cmd_share(args: NetworkShareArgs) -> Result<(), String> {
     let dir = state_dir(args.state_dir.as_deref())?;
     let workspace = args.workspace.unwrap_or_else(|| PathBuf::from("."));
-    let session = session_opts(args.bind.as_deref(), args.no_mdns, args.map_ports)?;
+    let session = session_opts(
+        args.bind.as_deref(),
+        args.no_mdns,
+        args.map_ports,
+        &args.relay,
+    )?;
     block_on(share(
         &dir,
         &workspace,
@@ -451,7 +490,12 @@ fn cmd_share(args: NetworkShareArgs) -> Result<(), String> {
 fn cmd_request(args: NetworkRequestArgs) -> Result<(), String> {
     let dir = state_dir(args.state_dir.as_deref())?;
     let workspace = args.workspace.unwrap_or_else(|| PathBuf::from("."));
-    let session = session_opts(args.bind.as_deref(), args.no_mdns, args.map_ports)?;
+    let session = session_opts(
+        args.bind.as_deref(),
+        args.no_mdns,
+        args.map_ports,
+        &args.relay,
+    )?;
     let info = block_on(request(
         &dir,
         &workspace,
@@ -532,12 +576,37 @@ fn conflicts_json(conflicts: &[SyncConflict]) -> Value {
     json!({ "count": conflicts.len(), "conflicts": conflicts })
 }
 
-fn session_opts(bind: Option<&str>, no_mdns: bool, map_ports: bool) -> Result<SessionOpts, String> {
+fn session_opts(
+    bind: Option<&str>,
+    no_mdns: bool,
+    map_ports: bool,
+    relays: &[String],
+) -> Result<SessionOpts, String> {
     Ok(SessionOpts {
         bind: bind.map(parse_bind).transpose()?,
         mdns: !no_mdns,
         map_ports,
+        relays: relays
+            .iter()
+            .map(|raw| parse_relay_url(raw))
+            .collect::<Result<_, _>>()?,
     })
+}
+
+fn parse_relay_url(raw: &str) -> Result<RelayUrl, String> {
+    let url: RelayUrl = raw
+        .parse()
+        .map_err(|err| format!("invalid relay URL: {err}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("relay URL must use http or https".into());
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "relay URL must not include a path prefix, query, or fragment; mount the relay at the origin root"
+                .into(),
+        );
+    }
+    Ok(url)
 }
 
 fn parse_bind(raw: &str) -> Result<SocketAddrV4, String> {
@@ -782,11 +851,25 @@ async fn share(
         digest: announcement.digest,
     };
     if let Some(path) = ready_file {
-        write_ready(path, &info)?;
+        write_ready(path, &info, &session.relays)?;
     }
     println!("Sharing repo memories.");
     println!("peer: {}", info.peer);
     println!("digest: {}", info.digest);
+    if session.relays.is_empty() {
+        println!("Relay: off");
+    } else {
+        println!("endpoint-id: {}", info.endpoint_id);
+        println!(
+            "Relay: {}",
+            session
+                .relays
+                .iter()
+                .map(|url| url.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     println!(
         "Port mapping: {}. Press Ctrl-C to stop. Nothing listens after that.",
         if session.map_ports { "on" } else { "off" }
@@ -818,7 +901,7 @@ async fn share(
                             version = next_version;
                         }
                         if ready_needs_update && let Some(path) = ready_file {
-                            write_ready(path, &info)?;
+                            write_ready(path, &info, &session.relays)?;
                             ready_needs_update = false;
                         }
                         Ok(())
@@ -845,7 +928,7 @@ async fn request(
     session: &SessionOpts,
 ) -> Result<RequestInfo, String> {
     let online = open_endpoint(dir, session).await?;
-    let targets = dial_targets(&online, peers, session.mdns)?;
+    let targets = dial_targets(online.endpoint.id(), &online.state, peers, session)?;
     let multi = all_peers || peers.len() > 1;
     let mut grants = MountGrants::default();
     grants.allow_write(MountLevel::Repo);
@@ -1086,35 +1169,35 @@ fn repo_only(scopes: &[String]) -> bool {
 }
 
 fn dial_targets(
-    online: &Online,
+    me: EndpointId,
+    state: &StateFile,
     peers: &[String],
-    mdns: bool,
+    session: &SessionOpts,
 ) -> Result<Vec<EndpointAddr>, String> {
     if !peers.is_empty() {
         let mut seen = HashSet::new();
         let mut targets = Vec::new();
         for peer in peers {
-            let (id, socket) = parse_peer(peer)?;
-            if seen.insert(id) {
-                targets.push(EndpointAddr::new(id).with_ip_addr(socket));
+            let target = parse_peer(peer, &session.relays)?;
+            if seen.insert(target.id) {
+                targets.push(target);
             }
         }
         return Ok(targets);
     }
-    if !mdns {
+    if !session.mdns && session.relays.is_empty() {
         return Err(
             "pass --peer <endpoint-id>@host:port. Discovery is off, and nothing was contacted before this check."
                 .into(),
         );
     }
-    let me = online.endpoint.id();
-    let roster = SignedRoster::open(&online.state.roster, &online.state.admin_public)?;
+    let roster = SignedRoster::open(&state.roster, &state.admin_public)?;
     let others: Vec<_> = roster
         .endpoints()
         .iter()
         .map(|entry| entry.endpoint_id)
         .filter(|id| *id != me)
-        .map(EndpointAddr::new)
+        .map(|id| with_relays(EndpointAddr::new(id), &session.relays))
         .collect();
     if others.is_empty() {
         return Err("nobody else is on this network yet".into());
@@ -1122,13 +1205,28 @@ fn dial_targets(
     Ok(others)
 }
 
-fn parse_peer(raw: &str) -> Result<(kimetsu_bus::EndpointId, SocketAddr), String> {
-    let (id, addr) = raw.trim().rsplit_once('@').ok_or(
-        "peer should look like <endpoint-id>@host:port, the line `kimetsu network share` prints",
-    )?;
+fn parse_peer(raw: &str, relays: &[RelayUrl]) -> Result<EndpointAddr, String> {
+    let raw = raw.trim();
+    let (id, addr) = match raw.rsplit_once('@') {
+        Some((id, addr)) => (id, Some(addr)),
+        None if !relays.is_empty() => (raw, None),
+        None => return Err(
+            "peer should look like <endpoint-id>@host:port, the line `kimetsu network share` prints"
+                .into(),
+        ),
+    };
     let id = id.parse().map_err(|err| format!("endpoint id: {err}"))?;
-    let addr = addr.parse().map_err(|err| format!("peer address: {err}"))?;
-    Ok((id, addr))
+    let mut target = EndpointAddr::new(id);
+    if let Some(addr) = addr {
+        target = target.with_ip_addr(addr.parse().map_err(|err| format!("peer address: {err}"))?);
+    }
+    Ok(with_relays(target, relays))
+}
+
+fn with_relays(target: EndpointAddr, relays: &[RelayUrl]) -> EndpointAddr {
+    relays
+        .iter()
+        .fold(target, |target, url| target.with_relay_url(url.clone()))
 }
 
 struct Online {
@@ -1151,7 +1249,7 @@ async fn open_endpoint(dir: &Path, session: &SessionOpts) -> Result<Online, Stri
     let endpoint = BusEndpoint::bind(EndpointConfig {
         secret_key: secret,
         roster,
-        relay: BusRelay::Disabled,
+        relay: session.relay_mode(),
         mdns: session.mdns,
         insecure_relay_tls: false,
         presence_path: dir.join("presence.json"),
@@ -1160,6 +1258,14 @@ async fn open_endpoint(dir: &Path, session: &SessionOpts) -> Result<Online, Stri
         map_ports: session.map_ports,
     })
     .await?;
+    if !session.relays.is_empty()
+        && tokio::time::timeout(PEER_TIMEOUT, endpoint.online())
+            .await
+            .is_err()
+    {
+        endpoint.close().await;
+        return Err("timed out waiting for a connection to a configured relay".into());
+    }
     let signer = PackSigner::from_secret_hex(&state.signer_secret)?;
     Ok(Online {
         endpoint,
@@ -1225,15 +1331,18 @@ fn dial_socket(endpoint: &BusEndpoint) -> Result<SocketAddr, String> {
     })
 }
 
-fn write_ready(path: &Path, info: &ShareInfo) -> Result<(), String> {
-    let body = serde_json::to_vec_pretty(&json!({
+fn write_ready(path: &Path, info: &ShareInfo, relays: &[RelayUrl]) -> Result<(), String> {
+    let mut ready = json!({
         "endpoint_id": info.endpoint_id,
         "dial": info.dial,
         "peer": info.peer,
         "digest": info.digest,
         "listening": true,
-    }))
-    .map_err(|err| err.to_string())?;
+    });
+    if !relays.is_empty() {
+        ready["relays"] = json!(relays);
+    }
+    let body = serde_json::to_vec_pretty(&ready).map_err(|err| err.to_string())?;
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1533,6 +1642,148 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_urls_are_opt_in_and_require_http_or_https() {
+        let default = session_opts(None, false, false, &[]).unwrap();
+        assert!(matches!(default.relay_mode(), BusRelay::Disabled));
+        let custom = session_opts(
+            None,
+            false,
+            false,
+            &[
+                "https://relay.example".into(),
+                "http://127.0.0.1:9000".into(),
+            ],
+        )
+        .unwrap();
+        let BusRelay::Custom(map) = custom.relay_mode() else {
+            panic!("expected custom relays");
+        };
+        assert_eq!(map.len(), 2);
+        assert!(custom.relays.iter().all(|url| map.contains(url)));
+        for raw in ["", "not a URL", "https://", "ftp://relay.example"] {
+            assert!(parse_relay_url(raw).unwrap_err().contains("relay URL"));
+        }
+    }
+
+    #[test]
+    fn relay_urls_must_point_to_the_origin_root() {
+        for raw in ["https://relay.example.com", "https://relay.example.com/"] {
+            assert!(parse_relay_url(raw).is_ok(), "{raw}");
+        }
+        for raw in [
+            "https://relay.example.com/prefix",
+            "https://relay.example.com/?a=1",
+            "https://relay.example.com/#frag",
+        ] {
+            assert!(
+                parse_relay_url(raw).unwrap_err().contains("origin root"),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_relay_arguments_accept_one_or_many_urls() {
+        assert!(mcp_relays(&json!({})).unwrap().is_empty());
+        assert!(mcp_relays(&json!({"relays": []})).unwrap().is_empty());
+        assert_eq!(
+            mcp_relays(&json!({
+                "relay": "https://relay.example",
+                "relays": ["http://localhost:8000"]
+            }))
+            .unwrap(),
+            [
+                parse_relay_url("https://relay.example").unwrap(),
+                parse_relay_url("http://localhost:8000").unwrap()
+            ]
+        );
+        for (args, message) in [
+            (json!({"relay": 1}), "relay must be a string"),
+            (
+                json!({"relays": "https://relay.example"}),
+                "relays must be an array of strings",
+            ),
+            (
+                json!({"relays": [false]}),
+                "relays must be an array of strings",
+            ),
+            (
+                json!({"relays": ["file:///relay"]}),
+                "relay URL must use http or https",
+            ),
+        ] {
+            assert_eq!(mcp_relays(&args).unwrap_err(), message);
+        }
+    }
+
+    #[test]
+    fn relay_targets_work_without_discovery_or_direct_addresses() {
+        let dir = std::env::temp_dir().join(format!("kimetsu-relay-targets-{}", ulid::Ulid::new()));
+        invite(&dir, "relay-targets").unwrap();
+        let state = load_state(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let me =
+            kimetsu_bus::SecretKey::from_bytes(&decode_hex_32(&state.endpoint_secret).unwrap())
+                .public();
+        let roster = SignedRoster::open(&state.roster, &state.admin_public).unwrap();
+        let peer = roster
+            .endpoints()
+            .iter()
+            .find(|entry| entry.endpoint_id != me)
+            .unwrap()
+            .endpoint_id;
+        let peer_id = peer.to_string();
+        let direct = format!("{peer}@127.0.0.1:1234");
+
+        let no_relay = session_opts(None, true, false, &[]).unwrap();
+        assert!(dial_targets(me, &state, &[], &no_relay).is_err());
+        assert!(
+            parse_peer(&peer_id, &[])
+                .unwrap_err()
+                .contains("@host:port")
+        );
+        let direct_only =
+            dial_targets(me, &state, &[direct.clone(), direct.clone()], &no_relay).unwrap();
+        assert_eq!(direct_only.len(), 1);
+        assert_eq!(direct_only[0].ip_addrs().count(), 1);
+        assert_eq!(direct_only[0].relay_urls().count(), 0);
+
+        let session = session_opts(
+            None,
+            true,
+            false,
+            &[
+                "https://relay.example".into(),
+                "http://localhost:9000".into(),
+            ],
+        )
+        .unwrap();
+        let explicit = dial_targets(me, &state, &[peer_id], &session).unwrap();
+        assert_eq!(explicit, dial_targets(me, &state, &[], &session).unwrap());
+        assert_eq!(explicit[0].id, peer);
+        assert_eq!(explicit[0].ip_addrs().count(), 0);
+        assert!(
+            session
+                .relays
+                .iter()
+                .all(|url| explicit[0].relay_urls().any(|candidate| candidate == url))
+        );
+        let both = parse_peer(&direct, &session.relays).unwrap();
+        assert_eq!(both.ip_addrs().count(), 1);
+        assert_eq!(both.relay_urls().count(), 2);
+        assert!(
+            parse_peer("not-an-endpoint", &session.relays)
+                .unwrap_err()
+                .contains("endpoint id")
+        );
+        assert!(
+            parse_peer(&format!("{peer}@invalid"), &session.relays)
+                .unwrap_err()
+                .contains("peer address")
+        );
+    }
 
     #[test]
     fn join_falls_back_to_stdin_when_hidden_input_fails() {

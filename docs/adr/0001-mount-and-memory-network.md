@@ -605,7 +605,14 @@ Main settles these. The cite is the code that decides them.
 
 1. **Canonical JSON.** The profile is `kimetsu-canon-json/1`, not RFC 8785. The body is UTF-8, object keys are sorted by raw UTF-8 bytes, and separators are `:` and `,` with no insignificant whitespace. The Ed25519 message is that same profile applied to `{"digest":"<hex>","scopes":[...]}`. The signature is RFC 8032 Ed25519 over those raw UTF-8 bytes, checked with `ed25519-dalek` `verify_strict`. It is not Ed25519ph and not Ed25519ctx. `signer` is the 32-byte public key as lowercase hex. `signature` is the 64-byte signature as lowercase hex. `crates/kimetsu-brain/src/signed_pack.rs:3`, `crates/kimetsu-brain/src/signed_pack.rs:21`, `crates/kimetsu-brain/src/signed_pack.rs:44`, and the pin test at `crates/kimetsu-brain/src/signed_pack.rs:864`.
 2. **Where `session` rows sit.** They live in the project SQLite file, keyed by level `session` and `session_id`. `crates/kimetsu-brain/src/mount.rs:3` and `crates/kimetsu-brain/src/project.rs:815`. `replay_preserves_session_level` reads `scope` from that project `memories` table and expects `session` (`crates/kimetsu-brain/src/mount.rs:480`, `crates/kimetsu-brain/src/mount.rs:518`).
-3. **Default relay.** A stock endpoint uses `BusRelay::Disabled` and does not know a public relay list. LAN discovery is mDNS plus direct QUIC. `BusRelay::Custom` is the operator-supplied relay map. The CLI binds `Disabled` and has no relay flag. `crates/kimetsu-bus/src/lib.rs:20`, `crates/kimetsu-bus/src/endpoint.rs:33`, `crates/kimetsu-bus/src/endpoint.rs:44`, `crates/kimetsu-cli/src/network.rs:5`, `crates/kimetsu-cli/src/network.rs:654`.
+3. **Default relay.** A stock endpoint uses `BusRelay::Disabled` and does not know a public relay list. LAN discovery is mDNS plus direct QUIC. For cross-subnet connections, pass the same operator-managed iroh relay URL to both commands:
+
+   ```sh
+   kimetsu network share --no-mdns --relay https://relay.example.org
+   kimetsu network request --no-mdns --relay https://relay.example.org --peer ENDPOINT_ID
+   ```
+
+   Use the endpoint ID printed by `share`, or omit `--peer` to try peers from the signed roster. Repeat `--relay` to supply multiple URLs. MCP requests accept `relay` or `relays` as well. Use HTTPS with a trusted certificate outside a controlled test network.
 5. **MCP `outcome`.** `kimetsu_brain_cite` takes an `outcome` field on the existing tool. Omitted outcome is `noop`. There is no second tool name. `crates/kimetsu-chat/src/mcp_server.rs:72`, `crates/kimetsu-chat/src/mcp_server.rs:1185`, `crates/kimetsu-chat/src/mcp_server.rs:2204`, `crates/kimetsu-chat/src/mcp_server.rs:2212`.
 
 ## Open questions

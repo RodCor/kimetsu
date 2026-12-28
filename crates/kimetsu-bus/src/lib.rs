@@ -41,7 +41,7 @@ pub mod protocol;
 mod roster;
 
 pub use endpoint::{BusEndpoint, BusRelay, BusStats, EndpointConfig, FetchedPack, PackRequest};
-pub use iroh::{EndpointAddr, EndpointId, SecretKey};
+pub use iroh::{EndpointAddr, EndpointId, RelayMap, RelayUrl, SecretKey};
 pub use presence::PresenceStore;
 pub use protocol::{
     ALPN, Announcement, FrameKind, LEGAL_FRAME_NAMES, discovery_user_data, parse_frame_kind,

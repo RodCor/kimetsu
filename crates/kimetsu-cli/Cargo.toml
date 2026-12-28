@@ -73,6 +73,9 @@ tracing-subscriber.workspace = true
 tokio = { workspace = true, optional = true }
 ulid.workspace = true
 
+[dev-dependencies]
+iroh-relay = { version = "1.4.1", features = ["server"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 

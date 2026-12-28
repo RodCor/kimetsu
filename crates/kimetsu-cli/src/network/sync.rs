@@ -108,9 +108,9 @@ pub(super) fn run(args: NetworkSyncArgs) -> Result<(), String> {
     let explicit = args
         .peer
         .iter()
-        .map(|value| parse_peer(value))
+        .map(|value| parse_peer(value, &[]).map(|addr| (addr.id, addr)))
         .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let session = session_opts(args.bind.as_deref(), args.no_mdns, false)?;
+    let session = session_opts(args.bind.as_deref(), args.no_mdns, false, &[])?;
     let (paths, _, _) =
         kimetsu_brain::project::load_project_readonly(workspace).map_err(|err| err.to_string())?;
     let lock = OpenOptions::new()
@@ -138,7 +138,7 @@ async fn sync_loop(
     dir: &Path,
     paths: &ProjectPaths,
     endpoint: &Arc<BusEndpoint>,
-    explicit: &BTreeMap<kimetsu_bus::EndpointId, std::net::SocketAddr>,
+    explicit: &BTreeMap<kimetsu_bus::EndpointId, EndpointAddr>,
     discover: bool,
     interval: u64,
 ) -> Result<(), String> {
@@ -159,11 +159,10 @@ async fn sync_loop(
             .repo_peers()
             .into_iter()
             .filter_map(|id| {
-                let addr = EndpointAddr::new(id);
                 if explicit.is_empty() && discover {
-                    Some(addr)
+                    Some(EndpointAddr::new(id))
                 } else {
-                    explicit.get(&id).map(|ip| addr.with_ip_addr(*ip))
+                    explicit.get(&id).cloned()
                 }
             })
             .collect();

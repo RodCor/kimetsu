@@ -3313,6 +3313,7 @@ dependencies = [
  "clap",
  "flate2",
  "interprocess",
+ "iroh-relay",
  "kimetsu-agent",
  "kimetsu-brain",
  "kimetsu-bus",

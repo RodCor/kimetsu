@@ -6,12 +6,13 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use kimetsu_brain::project;
 use kimetsu_core::memory::{MemoryKind, MemoryScope, MountLevel, mount_stored_scopes};
 use serde_json::{Value, json};
@@ -347,6 +348,7 @@ fn two_nodes_invite_join_share_request_then_leave() {
         serde_json::from_str(&fs::read_to_string(&ready).unwrap()).unwrap();
     let peer = ready_json["peer"].as_str().expect("peer").to_string();
     assert_eq!(ready_json["listening"], true);
+    assert!(ready_json.get("relays").is_none(), "{ready_json}");
 
     let fetched = run(&[
         "network",
@@ -452,6 +454,10 @@ impl TestNode {
     }
 
     fn share(&self) -> RunningShare {
+        self.share_with_args(&[])
+    }
+
+    fn share_with_args(&self, extra_args: &[&str]) -> RunningShare {
         let ready = self.state.join("ready.json");
         let child = Command::new(bin())
             .args([
@@ -467,6 +473,7 @@ impl TestNode {
                 "--ready-file",
                 ready.to_str().unwrap(),
             ])
+            .args(extra_args)
             .env("KIMETSU_USER_BRAIN", "0")
             .stdout(Stdio::null())
             .spawn()
@@ -520,6 +527,7 @@ impl TestNode {
             .args(["mcp", "serve", "--workspace", workspace.to_str().unwrap()])
             .env("KIMETSU_USER_BRAIN", "0")
             .env("KIMETSU_NETWORK_DIR", &self.state)
+            .env("KIMETSU_LOG", "info")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -764,6 +772,66 @@ fn json_output(output: Output) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn network_relay_only_request_with_cli_and_mcp() {
+    let mut config = ServerConfig::default();
+    config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+    let relay = Server::spawn(config).await.expect("local HTTP relay");
+    let relay_url = format!("http://{}/", relay.http_addr().unwrap());
+
+    tokio::task::spawn_blocking(move || {
+        let network = TestNetwork::new();
+        let bob = network.join("bob");
+        let lesson = "Violet arch cache layout is documented in the repo";
+        record(&network.alice.workspace, lesson);
+        let share = network.alice.share_with_args(&["--relay", &relay_url]);
+        let ready: Value =
+            serde_json::from_slice(&fs::read(network.alice.state.join("ready.json")).unwrap())
+                .unwrap();
+        assert_eq!(ready["relays"], json!([relay_url]));
+        let output = Command::new(bin())
+            .args(["network", "request", "--json", "--workspace"])
+            .arg(&bob.workspace)
+            .arg("--state-dir")
+            .arg(&bob.state)
+            .args([
+                "--bind",
+                "127.0.0.1:0",
+                "--no-mdns",
+                "--relay",
+                &relay_url,
+                "--peer",
+                ready["endpoint_id"].as_str().unwrap(),
+            ])
+            .env("KIMETSU_USER_BRAIN", "0")
+            .env("KIMETSU_LOG", "info")
+            .output()
+            .expect("request");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let request: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|err| panic!("{err}: {}", stdout_text(&output)));
+        assert_eq!(request["verified"], true, "{request}");
+        assert_eq!(request["digest"], ready["digest"], "{request}");
+        assert_eq!(active_on(&bob.workspace, lesson, MountLevel::Repo), 1);
+
+        let workspace = network.workspace("mcp");
+        let reply = bob.mcp_request(&workspace, json!({"relays":[relay_url],"all_peers":true}));
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{reply}"));
+        let request: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(request["peers_succeeded"], 1, "{request}");
+        assert_eq!(active_on(&workspace, lesson, MountLevel::Repo), 1);
+        drop(share);
+    })
+    .await
+    .unwrap();
 }
 
 #[test]
