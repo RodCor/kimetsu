@@ -59,6 +59,8 @@ pub struct Pack {
 pub struct PackRef {
     pub name: Option<String>,
     pub version: Option<String>,
+    pub signer: Option<String>,
+    pub peer: Option<String>,
 }
 
 /// Parse a pack file body: a [`Pack`] envelope OR a bare `Vec<MemoryExport>`
@@ -89,6 +91,7 @@ pub fn parse_pack_or_array(json: &str) -> KimetsuResult<(PackRef, Vec<MemoryExpo
             PackRef {
                 name: pack.name,
                 version: pack.version,
+                ..PackRef::default()
             },
             pack.memories,
         ));
@@ -792,11 +795,18 @@ pub(crate) fn import_pack_with_writer(
 
     // Stamp pack provenance on each installed memory for the duration of the load.
     let _prov = pack.map(|p| {
-        ImportProvenanceScope::new(serde_json::json!({
+        let mut provenance = serde_json::json!({
             "source": "pack",
             "pack_name": p.name,
             "pack_version": p.version,
-        }))
+        });
+        if let Some(signer) = &p.signer {
+            provenance["signer"] = serde_json::json!(signer);
+        }
+        if let Some(peer) = &p.peer {
+            provenance["peer"] = serde_json::json!(peer);
+        }
+        ImportProvenanceScope::new(provenance)
     });
     let owned_writer = if writer.is_none() {
         open_pack_writer(start, &scrubbed, scope_override, quarantine)?

@@ -96,6 +96,8 @@ pub(crate) fn apply_links(
     start: &Path,
     destination: MountLevel,
     links: &[SupersedeLink],
+    signer: Option<&str>,
+    peer: Option<&str>,
     writer: Option<&PackWriter>,
 ) -> KimetsuResult<ApplyCounts> {
     if links.is_empty() {
@@ -157,18 +159,21 @@ pub(crate) fn apply_links(
             // `source_hlc` is the peer's clock and is what orders two successors.
             // A raw remote HLC can sit before this brain's accept and replay
             // would then miss the row.
-            let event = Event::new(
-                RunId::new(),
-                "memory.superseded",
-                json!({
-                    "memory_id": pred_id,
-                    "survivor_id": succ_id,
-                    "use_count_delta": 0,
-                    "score_delta": 0.0,
-                    "level": destination.as_str(),
-                    "source_hlc": link.hlc,
-                }),
-            );
+            let mut payload = json!({
+                "memory_id": pred_id,
+                "survivor_id": succ_id,
+                "use_count_delta": 0,
+                "score_delta": 0.0,
+                "level": destination.as_str(),
+                "source_hlc": link.hlc,
+            });
+            if let Some(signer) = signer {
+                payload["source_signer"] = json!(signer);
+            }
+            if let Some(peer) = peer {
+                payload["source_peer"] = json!(peer);
+            }
+            let event = Event::new(RunId::new(), "memory.superseded", payload);
             projector::insert_event(conn, &event)?;
             survivors.insert(succ_id);
             if disagreed {

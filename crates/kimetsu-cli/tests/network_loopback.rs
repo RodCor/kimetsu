@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use kimetsu_brain::project;
-use kimetsu_core::memory::{MemoryKind, MountLevel, mount_stored_scopes};
+use kimetsu_core::memory::{MemoryKind, MemoryScope, MountLevel, mount_stored_scopes};
 use serde_json::{Value, json};
 
 fn bin() -> &'static str {
@@ -157,6 +157,7 @@ fn mcp_status_is_quiet_until_a_request_names_a_peer() {
                 let tools = value["result"]["tools"].to_string();
                 assert!(tools.contains("kimetsu_network_status"), "{tools}");
                 assert!(tools.contains("kimetsu_network_request"), "{tools}");
+                assert!(tools.contains("kimetsu_network_conflicts"), "{tools}");
                 saw_tools = true;
             }
             Some(3) => {
@@ -831,6 +832,97 @@ async fn network_relay_only_request_with_cli_and_mcp() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn network_conflicts_explains_two_peer_replacements_in_cli_and_mcp() {
+    let network = TestNetwork::new();
+    let bob = network.join("bob");
+    let carol = network.join("carol");
+    let predecessor = "The onboarding checklist is stored in the old binder";
+    let earlier = "The onboarding checklist is stored in the green binder";
+    let later = "The onboarding checklist is stored in the shared handbook";
+    let workspace = carol.workspace.to_str().unwrap();
+    let conflicts = |extra: &[&str]| {
+        let mut args = vec!["network", "conflicts", "--workspace", workspace];
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+    let empty = conflicts(&[]);
+    assert!(empty.status.success(), "{empty:?}");
+    assert_eq!(stdout_text(&empty), "No peer conflicts.");
+    assert_eq!(
+        json_output(conflicts(&["--json"])),
+        json!({"count": 0, "conflicts": []})
+    );
+
+    let mut grants = kimetsu_brain::mount::MountGrants::default();
+    grants.allow_write(MountLevel::Repo);
+    for (root, replacement) in [(&network.alice.workspace, earlier), (&bob.workspace, later)] {
+        let add =
+            |text| project::add_memory(root, MemoryScope::Repo, MemoryKind::Fact, text).unwrap();
+        let pred = add(predecessor);
+        let succ = add(replacement);
+        kimetsu_brain::mount::supersede(root, &grants, &pred, &succ).unwrap();
+    }
+    record(&carol.workspace, predecessor);
+    let alice = network.alice.share();
+    let bob = bob.share();
+    let pulled = json_output(carol.request(&carol.workspace, &[&alice.peer, &bob.peer], true));
+    assert_eq!(pulled["peers_succeeded"], 2, "{pulled}");
+    assert_eq!(pulled["conflicts"], 1, "{pulled}");
+    let alice_id = alice.endpoint_id().to_owned();
+    let bob_id = bob.endpoint_id().to_owned();
+    drop((alice, bob));
+
+    let body = json_output(conflicts(&["--json"]));
+    assert_eq!(body["count"], 1, "{body}");
+    let conflict = &body["conflicts"][0];
+    assert_eq!(conflict["predecessor_text"], predecessor, "{body}");
+    let candidates = conflict["replacements"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    for (text, peer, won) in [(earlier, &alice_id, false), (later, &bob_id, true)] {
+        let replacement = candidates.iter().find(|item| item["text"] == text).unwrap();
+        assert_eq!(replacement["peer"], peer.as_str(), "{body}");
+        assert!(replacement["signer"].as_str().is_some(), "{body}");
+        assert!(replacement["hlc"].as_str().is_some(), "{body}");
+        assert_eq!(replacement["origin"], "peer", "{body}");
+        assert_eq!(replacement["won"], won, "{body}");
+        if won {
+            assert_eq!(conflict["winner_id"], replacement["memory_id"], "{body}");
+        }
+    }
+    let human = conflicts(&[]);
+    assert!(human.status.success(), "{human:?}");
+    let human = stdout_text(&human);
+    assert!(human.contains(predecessor), "{human}");
+    assert!(
+        human.contains(&format!("{earlier} — peer {alice_id}, HLC")),
+        "{human}"
+    );
+    assert!(
+        human.lines().any(
+            |line| line.contains(&format!("{later} — peer {bob_id}, HLC"))
+                && line.ends_with(" (winner)")
+        ),
+        "{human}"
+    );
+
+    let call = |arguments| carol.mcp_call(&carol.workspace, "kimetsu_network_conflicts", arguments);
+    let mcp_json = |arguments| {
+        let reply = call(arguments);
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    assert_eq!(mcp_json(json!({})), body);
+    assert_eq!(
+        mcp_json(json!({"limit": 0})),
+        json!({"count": 0, "conflicts": []})
+    );
+    assert_eq!(
+        call(json!({"limit": -1}))["error"]["message"],
+        "limit must be a non-negative integer"
+    );
 }
 
 #[test]

@@ -2292,6 +2292,21 @@ enum NetworkCommand {
     /// Checks the signature before anything is written. An unknown signer
     /// is quarantined. Listens only while this command runs.
     Request(NetworkRequestArgs),
+    /// Inspect competing replacements recorded in this repo's brain without contacting peers.
+    Conflicts(NetworkConflictsArgs),
+}
+
+#[derive(Debug, Args)]
+struct NetworkConflictsArgs {
+    /// Repo whose brain to inspect. Defaults to the current directory.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    /// Maximum number of conflicts to show.
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]

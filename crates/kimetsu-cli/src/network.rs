@@ -17,6 +17,7 @@ use base64::Engine;
 use kimetsu_brain::mount::{SignedPackContents, prepare_signed_pack};
 use kimetsu_brain::packs::ImportSummary;
 use kimetsu_brain::signed_pack::{PackManifest, PackSigner, TrustStore};
+use kimetsu_brain::sync::{SyncConflict, list_sync_conflicts};
 use kimetsu_bus::{
     Announcement, BusEndpoint, BusRelay, EndpointAddr, EndpointConfig, EndpointId, PackRequest,
     RelayUrl, RosterAdmin, RosterEndpoint, SignedRoster,
@@ -26,8 +27,8 @@ use kimetsu_sdk::MountGrants;
 use serde_json::{Value, json};
 
 use crate::{
-    NetworkCommand, NetworkInviteArgs, NetworkJoinArgs, NetworkRequestArgs, NetworkShareArgs,
-    NetworkStateArgs, NetworkStatusArgs,
+    NetworkCommand, NetworkConflictsArgs, NetworkInviteArgs, NetworkJoinArgs, NetworkRequestArgs,
+    NetworkShareArgs, NetworkStateArgs, NetworkStatusArgs,
 };
 
 mod sync;
@@ -78,6 +79,7 @@ struct ImportCounts {
     deduped: usize,
     quarantined: usize,
     superseded: usize,
+    conflicts: usize,
 }
 
 impl ImportCounts {
@@ -86,10 +88,15 @@ impl ImportCounts {
         self.deduped += counts.deduped;
         self.quarantined += counts.quarantined;
         self.superseded += counts.superseded;
+        self.conflicts += counts.conflicts;
     }
 
     fn is_empty(&self) -> bool {
-        self.imported == 0 && self.deduped == 0 && self.quarantined == 0 && self.superseded == 0
+        self.imported == 0
+            && self.deduped == 0
+            && self.quarantined == 0
+            && self.superseded == 0
+            && self.conflicts == 0
     }
 }
 
@@ -100,6 +107,7 @@ impl From<ImportSummary> for ImportCounts {
             deduped: summary.deduped,
             quarantined: summary.quarantined,
             superseded: summary.superseded,
+            conflicts: summary.conflicts,
         }
     }
 }
@@ -180,6 +188,7 @@ pub(crate) fn run(command: NetworkCommand) -> Result<(), String> {
         NetworkCommand::Share(args) => cmd_share(args),
         NetworkCommand::Sync(args) => sync::run(args),
         NetworkCommand::Request(args) => cmd_request(args),
+        NetworkCommand::Conflicts(args) => cmd_conflicts(args),
     }
 }
 
@@ -194,6 +203,21 @@ pub(crate) fn mcp_tools() -> Vec<kimetsu_chat::mcp_server::McpToolExtension> {
                 "inputSchema": { "type": "object", "properties": {} }
             }),
             call: mcp_status,
+        },
+        kimetsu_chat::mcp_server::McpToolExtension {
+            name: "kimetsu_network_conflicts",
+            writes: false,
+            definition: json!({
+                "name": "kimetsu_network_conflicts",
+                "description": "Inspect recorded competing memory replacements, their authors, and the current winner. Does not contact peers.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer", "minimum": 0, "default": 50 }
+                    }
+                }
+            }),
+            call: mcp_conflicts,
         },
         kimetsu_chat::mcp_server::McpToolExtension {
             name: "kimetsu_network_request",
@@ -223,6 +247,17 @@ fn mcp_status(workspace: &Path, _arguments: &Value) -> Result<Value, String> {
     let dir = state_dir(None)?;
     let report = status_of(&dir)?;
     Ok(workspace_status_json(&report, workspace))
+}
+
+fn mcp_conflicts(workspace: &Path, arguments: &Value) -> Result<Value, String> {
+    let limit = match arguments.get("limit") {
+        None => 50,
+        Some(value) => value
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .ok_or("limit must be a non-negative integer")?,
+    };
+    Ok(conflicts_json(&read_conflicts(workspace, limit)?))
 }
 
 fn mcp_request(workspace: &Path, arguments: &Value) -> Result<Value, String> {
@@ -487,9 +522,58 @@ fn cmd_request(args: NetworkRequestArgs) -> Result<(), String> {
         if info.counts.quarantined > 0 {
             println!("Quarantined memories stay out of retrieval until you accept them.");
         }
+        if info.counts.conflicts > 0 {
+            println!("Inspect competing replacements with `kimetsu network conflicts`.");
+        }
         println!("Nothing is listening now.");
     }
     Ok(())
+}
+
+fn cmd_conflicts(args: NetworkConflictsArgs) -> Result<(), String> {
+    let workspace = args.workspace.as_deref().unwrap_or_else(|| Path::new("."));
+    let conflicts = read_conflicts(workspace, args.limit)?;
+    if args.json {
+        println!("{}", conflicts_json(&conflicts));
+    } else if conflicts.is_empty() {
+        println!("No peer conflicts.");
+    } else {
+        for conflict in conflicts {
+            println!("Competing replacements for: {}", conflict.predecessor_text);
+            for replacement in conflict.replacements {
+                let author = if let Some(peer) = replacement.peer {
+                    format!("peer {peer}")
+                } else if let Some(signer) = replacement.signer {
+                    let short: String = signer.chars().take(12).collect();
+                    format!("signer {short}")
+                } else if replacement.origin == "peer" {
+                    "unknown peer".to_string()
+                } else {
+                    "local".to_string()
+                };
+                let winner = if replacement.won { " (winner)" } else { "" };
+                println!(
+                    "  - {} — {author}, HLC {}{winner}",
+                    replacement
+                        .text
+                        .as_deref()
+                        .unwrap_or(&replacement.memory_id),
+                    replacement.hlc.as_deref().unwrap_or("unknown")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_conflicts(workspace: &Path, limit: usize) -> Result<Vec<SyncConflict>, String> {
+    let (_, _, conn) =
+        kimetsu_brain::project::load_project_readonly(workspace).map_err(|err| err.to_string())?;
+    list_sync_conflicts(&conn, limit).map_err(|err| err.to_string())
+}
+
+fn conflicts_json(conflicts: &[SyncConflict]) -> Value {
+    json!({ "count": conflicts.len(), "conflicts": conflicts })
 }
 
 fn session_opts(
@@ -1537,6 +1621,7 @@ fn request_json(info: &RequestInfo) -> Value {
         "deduped": info.counts.deduped,
         "quarantined": info.counts.quarantined,
         "superseded": info.counts.superseded,
+        "conflicts": info.counts.conflicts,
         "listening": false,
         "peers_contacted": info.peers.len(),
         "peers_succeeded": info.count_peers(PeerStatus::Ok),
