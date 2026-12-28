@@ -443,6 +443,8 @@ impl TestNode {
             "network",
             "status",
             "--json",
+            "--workspace",
+            self.workspace.to_str().unwrap(),
             "--state-dir",
             self.state.to_str().unwrap(),
         ]))
@@ -509,6 +511,10 @@ impl TestNode {
     }
 
     fn mcp_request(&self, workspace: &Path, arguments: Value) -> Value {
+        self.mcp_call(workspace, "kimetsu_network_request", arguments)
+    }
+
+    fn mcp_call(&self, workspace: &Path, name: &str, arguments: Value) -> Value {
         let mut child = Command::new(bin())
             .args(["mcp", "serve", "--workspace", workspace.to_str().unwrap()])
             .env("KIMETSU_USER_BRAIN", "0")
@@ -522,7 +528,7 @@ impl TestNode {
         for message in [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-                "name":"kimetsu_network_request","arguments":arguments
+                "name":name,"arguments":arguments
             }}),
         ] {
             writeln!(stdin, "{message}").unwrap();
@@ -541,6 +547,150 @@ impl TestNode {
             .find(|message| message["id"] == 2)
             .unwrap_or_else(|| panic!("missing MCP reply: {stdout}"))
     }
+}
+
+#[test]
+fn workspace_sync_pulls_live_facts_and_reports_offline_peers_without_dialing_from_recall() {
+    let network = TestNetwork::new();
+    let offline = network.join("offline");
+    let receiver = network.join("receiver");
+    let off_id = offline.status()["endpoint_id"].as_str().unwrap().to_owned();
+    let offline_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let off_peer = format!("{off_id}@{}", offline_socket.local_addr().unwrap());
+    let initial = "Birch markers identify the north trail";
+    let late = "Willow markers identify the west trail";
+    record(&network.alice.workspace, initial);
+    let publisher = network.alice.share();
+    let receiver_share = receiver.share();
+    assert!(receiver.status()["workspace_sync"].is_null());
+    std::thread::sleep(Duration::from_millis(2300));
+    assert_eq!(active_on(&receiver.workspace, initial, MountLevel::Repo), 0);
+    assert!(receiver.status()["workspace_sync"].is_null());
+    drop(receiver_share);
+
+    let child = Command::new(bin())
+        .args([
+            "network",
+            "sync",
+            "--interval",
+            "2",
+            "--workspace",
+            receiver.workspace.to_str().unwrap(),
+            "--state-dir",
+            receiver.state.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--no-mdns",
+            "--peer",
+            &publisher.peer,
+            "--peer",
+            &off_peer,
+        ])
+        .env("KIMETSU_USER_BRAIN", "0")
+        .spawn()
+        .unwrap();
+    let mut sync = RunningShare {
+        child,
+        peer: String::new(),
+    };
+    let wait_for_status = |sync: &mut RunningShare, predicate: &dyn Fn(&Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(
+                sync.child.try_wait().unwrap().is_none(),
+                "sync exited early"
+            );
+            let view = receiver.status()["workspace_sync"].clone();
+            if predicate(&view) {
+                return view;
+            }
+            assert!(Instant::now() < deadline, "last sync status: {view}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let publisher_id = publisher.endpoint_id();
+    let status = wait_for_status(&mut sync, &|view| {
+        view["peers"][publisher_id]["records_imported"] == 1
+    });
+    let online = &status["peers"][publisher_id];
+    assert_eq!(online["stale"], false);
+    assert_eq!(online["pending_review"], 0);
+    assert!(online["last_error"].is_null());
+    assert!(online["last_attempt"].as_i64().unwrap() <= online["last_success"].as_i64().unwrap());
+    let status = wait_for_status(&mut sync, &|view| {
+        view["peers"][&off_id]["consecutive_failures"] == 1
+    });
+    let failed = &status["peers"][&off_id];
+    assert_eq!(failed["stale"], true);
+    assert!(failed["last_success"].is_null());
+    assert!(
+        failed["last_error"]
+            .as_str()
+            .is_some_and(|err| !err.is_empty())
+    );
+    assert!(
+        failed["next_attempt"].as_i64().unwrap() - failed["last_attempt"].as_i64().unwrap() >= 4
+    );
+    assert_eq!(active_on(&receiver.workspace, initial, MountLevel::Repo), 1);
+
+    record(&network.alice.workspace, late);
+    wait_for_status(&mut sync, &|view| {
+        view["peers"][publisher_id]["records_imported"] == 1
+            && active_on(&receiver.workspace, late, MountLevel::Repo) == 1
+    });
+    let status = wait_for_status(&mut sync, &|view| {
+        view["peers"][&off_id]["consecutive_failures"] == 2
+    });
+    let retry = &status["peers"][&off_id];
+    assert!(retry["next_attempt"].as_i64().unwrap() - retry["last_attempt"].as_i64().unwrap() >= 8);
+    assert_eq!(status["peers"][publisher_id]["stale"], false);
+    drop(sync);
+    drop(publisher);
+    let sidecar = receiver.state.join("presence.json");
+    let presence = fs::read(&sidecar).ok();
+    let online = receiver.status()["workspace_sync"].clone();
+    let mcp = receiver.mcp_call(&receiver.workspace, "kimetsu_network_status", json!({}));
+    let body: Value =
+        serde_json::from_str(mcp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body["workspace_sync"]["peers"][&off_id],
+        online["peers"][&off_id]
+    );
+    let other_workspace = network.workspace("not-synced");
+    let mcp = receiver.mcp_call(&other_workspace, "kimetsu_network_status", json!({}));
+    let body: Value =
+        serde_json::from_str(mcp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body["workspace_sync"].is_null());
+
+    offline_socket.set_nonblocking(true).unwrap();
+    let mut packet = [0; 2048];
+    while offline_socket.recv(&mut packet).is_ok() {}
+    let recall = Command::new(bin())
+        .current_dir(&receiver.workspace)
+        .args(["brain", "context", "--json", "--no-ambient", late])
+        .env("KIMETSU_NETWORK_DIR", &receiver.state)
+        .env("KIMETSU_USER_BRAIN", "0")
+        .output()
+        .unwrap();
+    assert!(
+        recall.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recall.stderr)
+    );
+    let recall = json_output(recall);
+    assert!(
+        recall["capsules"].as_array().unwrap().iter().any(|item| {
+            item["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains(late))
+        }),
+        "{recall}"
+    );
+    assert_eq!(
+        offline_socket.recv(&mut packet).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(sidecar).ok(), presence);
 }
 
 struct RunningShare {

@@ -287,6 +287,27 @@ impl BusEndpoint {
         self.roster_state().roster.allows(endpoint_id)
     }
 
+    /// Current roster peers that may serve Repo packs to this endpoint.
+    pub fn repo_peers(&self) -> Vec<EndpointId> {
+        let state = self.roster_state();
+        if !state
+            .roster
+            .may_use_mount(self.inner.endpoint_id, MountLevel::Repo)
+        {
+            return Vec::new();
+        }
+        state
+            .roster
+            .endpoints()
+            .iter()
+            .filter(|entry| {
+                entry.endpoint_id != self.inner.endpoint_id
+                    && entry.mounts.contains(&MountLevel::Repo)
+            })
+            .map(|entry| entry.endpoint_id)
+            .collect()
+    }
+
     /// Adopt `json` when it is a newer roster from the pinned admin and the
     /// same group. A same-generation fork is refused and left unmerged.
     pub fn install_roster(&self, json: &str) -> Result<(), String> {

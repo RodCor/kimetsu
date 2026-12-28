@@ -1,5 +1,5 @@
 //! `kimetsu network`. Membership commands never open a socket.
-//! `share` and `request` bind only while they run, and only after join.
+//! `share`, `request`, and `sync` bind only while they run, and only after join.
 
 use kimetsu_core::KimetsuResult;
 
@@ -30,6 +30,7 @@ fn disabled(command: NetworkCommand) -> KimetsuResult<()> {
         | NetworkCommand::Join(_)
         | NetworkCommand::Leave(_)
         | NetworkCommand::Share(_)
+        | NetworkCommand::Sync(_)
         | NetworkCommand::Request(_) => {
             Err("This build of kimetsu does not include the peer network. \
              Release and npm builds do. Nothing is listening."
