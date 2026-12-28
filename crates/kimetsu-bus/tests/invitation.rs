@@ -258,6 +258,74 @@ async fn invitation_converges_and_then_a_signed_pack_imports() {
 }
 
 #[tokio::test]
+async fn repo_recipients_limit_announcements_and_known_digest_requests() {
+    let built = pair();
+    let excluded_key = SecretKey::generate();
+    let excluded =
+        RosterEndpoint::new(excluded_key.public(), &[MountLevel::Repo], None::<&str>).unwrap();
+    let latest = SignedRoster::open(
+        &built.admin.invite(&built.invited, excluded).unwrap(),
+        &built.admin.public_key_hex(),
+    )
+    .unwrap();
+    let alice_path = scratch("recipient-alice");
+    let bob_path = scratch("recipient-bob");
+    let excluded_path = scratch("recipient-excluded");
+    let alice = bind(built.alice_key, built.invited.clone(), alice_path, "alice").await;
+    let bob = bind(built.bob_key, latest.clone(), bob_path, "bob").await;
+    let excluded = bind(excluded_key, latest, excluded_path, "excluded").await;
+    let bob_addr = bob.direct_addr().await.unwrap();
+    bob.set_allowed_recipients(Some([alice.id()].into()));
+    let pack = bob
+        .publish_memories(
+            &manifest(),
+            &["repo".into()],
+            &[memory("Only the selected peer receives this fact")],
+            &built.signer,
+        )
+        .unwrap();
+    assert_eq!(
+        alice
+            .fetch_verified(bob_addr.clone(), &pack.digest)
+            .await
+            .unwrap()
+            .digest_hex,
+        pack.digest
+    );
+    assert_eq!(alice.roster_generation(), bob.roster_generation());
+    assert!(
+        excluded
+            .exchange_announcements(bob_addr.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let rejected = excluded
+        .fetch_verified(bob_addr.clone(), &pack.digest)
+        .await
+        .err()
+        .unwrap();
+    assert!(rejected.contains("not an allowed recipient"), "{rejected}");
+    bob.set_allowed_recipients(Some(Default::default()));
+    assert!(
+        alice
+            .exchange_announcements(bob_addr.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let rejected = alice
+        .fetch_verified(bob_addr, &pack.digest)
+        .await
+        .err()
+        .unwrap();
+    assert!(rejected.contains("not an allowed recipient"), "{rejected}");
+    alice.close().await;
+    bob.close().await;
+    excluded.close().await;
+}
+
+#[tokio::test]
 async fn removal_reissue_blocks_request_pack_and_the_next_bind() {
     let built = pair();
     let alice_path = scratch("alice-remove");

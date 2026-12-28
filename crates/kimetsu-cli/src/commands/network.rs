@@ -29,6 +29,7 @@ fn disabled(command: NetworkCommand) -> KimetsuResult<()> {
         NetworkCommand::Invite(_)
         | NetworkCommand::Join(_)
         | NetworkCommand::Leave(_)
+        | NetworkCommand::Remove(_)
         | NetworkCommand::Share(_)
         | NetworkCommand::Sync(_)
         | NetworkCommand::Request(_)

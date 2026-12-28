@@ -59,6 +59,22 @@ pub struct ProjectConfig {
     /// Used only by an explicit `brain context --decisions` invocation.
     #[serde(default)]
     pub decisions: DecisionSection,
+    #[serde(default, skip_serializing_if = "NetworkSection::is_unrestricted")]
+    pub network: NetworkSection,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSection {
+    /// None shares with all roster members; an empty list shares with nobody.
+    #[serde(default)]
+    pub recipients: Option<Vec<String>>,
+}
+
+impl NetworkSection {
+    fn is_unrestricted(&self) -> bool {
+        self.recipients.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -117,6 +133,7 @@ impl ProjectConfig {
                 level: "deep".to_string(),
             },
             decisions: DecisionSection::default(),
+            network: NetworkSection::default(),
         }
     }
 
@@ -2468,6 +2485,44 @@ max_total_cost_usd = 250.0
             reloaded.sync.machine_id, "my-laptop-01",
             "sync.machine_id must round-trip"
         );
+    }
+
+    #[test]
+    fn network_config_rejects_unknown_recipient_keys() {
+        let default = ProjectConfig::default_for_project("demo")
+            .to_toml()
+            .unwrap();
+        let err = ProjectConfig::from_toml(&format!(
+            "{default}\n[network]\nrecipient = [\"peer-one\"]\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field `recipient`"), "{err}");
+    }
+
+    #[test]
+    fn network_recipients_distinguish_unrestricted_from_an_empty_list() {
+        let default = ProjectConfig::default_for_project("demo")
+            .to_toml()
+            .unwrap();
+        assert!(!default.contains("[network]"));
+        assert!(
+            ProjectConfig::from_toml(&default)
+                .unwrap()
+                .network
+                .recipients
+                .is_none()
+        );
+        for (raw, expected) in [
+            ("[]", Vec::new()),
+            (r#"["peer-one", "peer-two"]"#, vec!["peer-one", "peer-two"]),
+        ] {
+            let cfg =
+                ProjectConfig::from_toml(&format!("{default}\n[network]\nrecipients = {raw}"))
+                    .unwrap();
+            let round_trip = ProjectConfig::from_toml(&cfg.to_toml().unwrap()).unwrap();
+            assert_eq!(round_trip.network.recipients.unwrap(), expected);
+        }
     }
 
     /// S3-cfg-3: default_for_project gives an unconfigured sync section.

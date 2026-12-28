@@ -459,6 +459,9 @@ impl TestNode {
 
     fn share_with_args(&self, extra_args: &[&str]) -> RunningShare {
         let ready = self.state.join("ready.json");
+        if ready.exists() {
+            fs::remove_file(&ready).unwrap();
+        }
         let child = Command::new(bin())
             .args([
                 "network",
@@ -922,6 +925,162 @@ fn network_conflicts_explains_two_peer_replacements_in_cli_and_mcp() {
     assert_eq!(
         call(json!({"limit": -1}))["error"]["message"],
         "limit must be a non-negative integer"
+    );
+}
+
+fn assert_network_error(output: Output, expected: &str) {
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains(expected),
+        "expected {expected:?}, got {error}"
+    );
+}
+
+#[test]
+fn repo_share_uses_project_recipients_unless_flags_override_them() {
+    let network = TestNetwork::new();
+    let alice = &network.alice;
+    let bob = network.join("bob");
+    let carol = network.join("carol");
+    let bob_id = bob.status()["endpoint_id"].as_str().unwrap().to_string();
+    let carol_id = carol.status()["endpoint_id"].as_str().unwrap().to_string();
+    let workspace = &alice.workspace;
+    let fact = "The trail markers are painted blue";
+    record(workspace, fact);
+    let path = kimetsu_core::paths::ProjectPaths::at_root(workspace).project_toml;
+    let original = fs::read_to_string(&path).unwrap();
+    let set_recipients = |ids: &[&str]| {
+        let list = serde_json::to_string(ids).unwrap();
+        fs::write(
+            &path,
+            format!("{original}\n[network]\nrecipients = {list}\n"),
+        )
+        .unwrap();
+    };
+    let fetch = |node: &TestNode, share: &RunningShare| {
+        node.request(&node.workspace, &[&share.peer], false)
+    };
+    set_recipients(&[&bob_id]);
+    let share = alice.share();
+    assert_eq!(json_output(fetch(&bob, &share))["imported"], 1);
+    assert_network_error(fetch(&carol, &share), "not sharing a repo pack");
+    drop(share);
+
+    set_recipients(&[]);
+    let share = alice.share();
+    assert_network_error(fetch(&bob, &share), "not sharing a repo pack");
+    assert_network_error(fetch(&carol, &share), "not sharing a repo pack");
+    drop(share);
+
+    set_recipients(&[&bob_id]);
+    let share = alice.share_with_args(&["--recipient", &carol_id]);
+    assert_eq!(json_output(fetch(&carol, &share))["imported"], 1);
+    assert_network_error(fetch(&bob, &share), "not sharing a repo pack");
+    drop(share);
+
+    set_recipients(&["not-an-endpoint"]);
+    let run_share = |extra: &[&str]| {
+        let mut args = vec![
+            "network",
+            "share",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--state-dir",
+            alice.state.to_str().unwrap(),
+            "--no-mdns",
+        ];
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+    assert_network_error(run_share(&[]), "network.recipients: invalid endpoint ID");
+    assert_network_error(
+        run_share(&["--recipient", &carol_id, "--recipient", "invalid"]),
+        "--recipient: invalid endpoint ID",
+    );
+    let share = alice.share_with_args(&["--recipient", &bob_id, "--recipient", &carol_id]);
+    assert_eq!(json_output(fetch(&bob, &share))["deduped"], 1);
+    assert_eq!(json_output(fetch(&carol, &share))["deduped"], 1);
+}
+
+#[test]
+fn founder_removes_member_and_live_share_delivers_the_removal_roster() {
+    let network = TestNetwork::new();
+    let alice = &network.alice;
+    let bob = network.join("bob");
+    let carol = network.join("carol");
+    let before = alice.status();
+    let alice_id = before["endpoint_id"].as_str().unwrap();
+    let bob_id = bob.status()["endpoint_id"].as_str().unwrap().to_string();
+    let remove = |node: &TestNode, id: &str| {
+        run(&[
+            "network",
+            "remove",
+            id,
+            "--json",
+            "--state-dir",
+            node.state.to_str().unwrap(),
+        ])
+    };
+    assert_network_error(
+        remove(&carol, &bob_id),
+        "only the person who created the network",
+    );
+    assert_network_error(remove(alice, alice_id), "cannot remove their own endpoint");
+    assert_eq!(alice.status(), before);
+
+    record(&alice.workspace, "The north gate opens at sunrise");
+    let share = alice.share();
+    assert_eq!(
+        json_output(bob.request(&bob.workspace, &[&share.peer], false))["imported"],
+        1
+    );
+    let roster_path = alice.state.join("roster.json");
+    let roster_before: Value = serde_json::from_slice(&fs::read(&roster_path).unwrap()).unwrap();
+    let bob_signers = roster_before["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["endpoint_id"] == bob_id)
+        .unwrap()["signers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(bob_signers.len(), 1);
+    let bob_signer = bob_signers[0].as_str().unwrap();
+    let trust_path = alice.state.join("trust.json");
+    let trusts_bob = || {
+        kimetsu_brain::signed_pack::TrustStore::load(&trust_path)
+            .unwrap()
+            .trusts(bob_signer, MountLevel::Repo)
+    };
+    assert!(trusts_bob());
+
+    let generation = before["generation"].as_u64().unwrap() + 1;
+    assert_eq!(
+        json_output(remove(alice, &bob_id)),
+        json!({
+            "removed": bob_id, "group": "loopback", "generation": generation,
+            "remaining": 2, "listening": false,
+        })
+    );
+    assert!(!trusts_bob());
+    assert_eq!(alice.status()["generation"], generation);
+    assert_network_error(
+        bob.request(&bob.workspace, &[&share.peer], false),
+        "removed from the roster",
+    );
+    assert_eq!(bob.status()["generation"], generation);
+    assert_eq!(
+        fs::read(bob.state.join("roster.json")).unwrap(),
+        fs::read(roster_path).unwrap()
+    );
+    assert_network_error(
+        bob.request(&bob.workspace, &[&share.peer], false),
+        "removed from the network",
+    );
+    assert_eq!(
+        json_output(carol.request(&carol.workspace, &[&share.peer], false))["imported"],
+        1
     );
 }
 
