@@ -506,6 +506,12 @@ fn parse_relay_url(raw: &str) -> Result<RelayUrl, String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("relay URL must use http or https".into());
     }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "relay URL must not include a path prefix, query, or fragment; mount the relay at the origin root"
+                .into(),
+        );
+    }
     Ok(url)
 }
 
@@ -1524,6 +1530,23 @@ mod tests {
         assert!(custom.relays.iter().all(|url| map.contains(url)));
         for raw in ["", "not a URL", "https://", "ftp://relay.example"] {
             assert!(parse_relay_url(raw).unwrap_err().contains("relay URL"));
+        }
+    }
+
+    #[test]
+    fn relay_urls_must_point_to_the_origin_root() {
+        for raw in ["https://relay.example.com", "https://relay.example.com/"] {
+            assert!(parse_relay_url(raw).is_ok(), "{raw}");
+        }
+        for raw in [
+            "https://relay.example.com/prefix",
+            "https://relay.example.com/?a=1",
+            "https://relay.example.com/#frag",
+        ] {
+            assert!(
+                parse_relay_url(raw).unwrap_err().contains("origin root"),
+                "{raw}"
+            );
         }
     }
 
