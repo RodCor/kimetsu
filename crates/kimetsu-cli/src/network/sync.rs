@@ -218,7 +218,7 @@ async fn sync_loop(
                 },
             )
             .await?;
-            super::absorb_roster_file(dir, &super::load_state(dir)?)?;
+            super::absorb_roster_file(dir)?;
         } else if changed {
             persist(&path, &mut status)?;
         }
