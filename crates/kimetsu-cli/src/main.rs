@@ -2278,9 +2278,14 @@ enum NetworkCommand {
     Status(NetworkStatusArgs),
     /// Forget the network.
     Leave(NetworkStateArgs),
+    /// Remove an endpoint from the network roster without listening.
+    Remove(NetworkRemoveArgs),
     /// Send this repo's memories and wait for someone to fetch them.
     ///
     /// Listens until you press Ctrl-C. Only the repo mount is shared.
+    /// By default, all roster members can fetch it. Set `[network] recipients`
+    /// in project.toml to restrict sharing; an empty list shares with nobody.
+    /// Repeat `--recipient` to override the configured list for this run.
     /// Router port mapping stays off unless you pass `--map-ports`.
     Share(NetworkShareArgs),
     /// Periodically pull repo memories into this workspace until Ctrl-C.
@@ -2378,6 +2383,18 @@ struct NetworkSyncArgs {
 }
 
 #[derive(Debug, Args)]
+struct NetworkRemoveArgs {
+    /// Endpoint ID of the member to remove.
+    endpoint_id: String,
+    /// Where network keys live. Defaults to ~/.kimetsu/network.
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct NetworkShareArgs {
     /// Where network keys live. Defaults to ~/.kimetsu/network.
     #[arg(long)]
@@ -2385,6 +2402,9 @@ struct NetworkShareArgs {
     /// Repo whose brain to share. Defaults to the current directory.
     #[arg(long)]
     workspace: Option<PathBuf>,
+    /// Allow only these roster endpoints. Repeat to override the repo's recipient list.
+    #[arg(long, value_name = "ENDPOINT_ID")]
+    recipient: Vec<String>,
     /// IPv4 socket to bind, for example `127.0.0.1:0`.
     #[arg(long)]
     bind: Option<String>,

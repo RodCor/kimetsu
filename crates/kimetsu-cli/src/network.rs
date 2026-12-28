@@ -1,10 +1,10 @@
 //! User-facing session for the memory bus.
 //!
-//! Invite, join, status, and leave touch only files. [`open_endpoint`] is the
+//! Invite, join, status, leave, and remove touch only files. [`open_endpoint`] is the
 //! only call to [`kimetsu_bus::BusEndpoint::bind`], and only `share`,
 //! `request`, and `sync` use it. Relays and port mapping stay off unless opted in.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, BufRead, IsTerminal};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -27,8 +27,8 @@ use kimetsu_sdk::MountGrants;
 use serde_json::{Value, json};
 
 use crate::{
-    NetworkCommand, NetworkConflictsArgs, NetworkInviteArgs, NetworkJoinArgs, NetworkRequestArgs,
-    NetworkShareArgs, NetworkStateArgs, NetworkStatusArgs,
+    NetworkCommand, NetworkConflictsArgs, NetworkInviteArgs, NetworkJoinArgs, NetworkRemoveArgs,
+    NetworkRequestArgs, NetworkShareArgs, NetworkStateArgs, NetworkStatusArgs,
 };
 
 mod sync;
@@ -185,6 +185,7 @@ pub(crate) fn run(command: NetworkCommand) -> Result<(), String> {
         NetworkCommand::Join(args) => cmd_join(args),
         NetworkCommand::Status(args) => cmd_status(args),
         NetworkCommand::Leave(args) => cmd_leave(args),
+        NetworkCommand::Remove(args) => cmd_remove(args),
         NetworkCommand::Share(args) => cmd_share(args),
         NetworkCommand::Sync(args) => sync::run(args),
         NetworkCommand::Request(args) => cmd_request(args),
@@ -469,6 +470,35 @@ fn cmd_leave(args: NetworkStateArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_remove(args: NetworkRemoveArgs) -> Result<(), String> {
+    let dir = state_dir(args.state_dir.as_deref())?;
+    let endpoint_id = args
+        .endpoint_id
+        .parse()
+        .map_err(|err| format!("invalid endpoint ID {:?}: {err}", args.endpoint_id))?;
+    let roster = remove(&dir, endpoint_id)?;
+    if args.json {
+        println!(
+            "{}",
+            json!({
+                "removed": endpoint_id.to_string(),
+                "group": roster.group(),
+                "generation": roster.generation(),
+                "remaining": roster.endpoints().len(),
+                "listening": false,
+            })
+        );
+    } else {
+        println!(
+            "Removed {endpoint_id} from \"{}\" (generation {}, {} remaining). Nothing was contacted.",
+            roster.group(),
+            roster.generation(),
+            roster.endpoints().len()
+        );
+    }
+    Ok(())
+}
+
 fn cmd_share(args: NetworkShareArgs) -> Result<(), String> {
     let dir = state_dir(args.state_dir.as_deref())?;
     let workspace = args.workspace.unwrap_or_else(|| PathBuf::from("."));
@@ -482,6 +512,7 @@ fn cmd_share(args: NetworkShareArgs) -> Result<(), String> {
         &dir,
         &workspace,
         &session,
+        &args.recipient,
         args.ready_file.as_deref(),
         Duration::from_secs(u64::from(args.refresh_interval)),
     ))
@@ -798,6 +829,31 @@ fn status_of(dir: &Path) -> Result<StatusReport, String> {
     })
 }
 
+fn remove(dir: &Path, endpoint_id: EndpointId) -> Result<SignedRoster, String> {
+    let mut state = load_state(dir)?;
+    if state.role != "founder" {
+        return Err("only the person who created the network can remove members".into());
+    }
+    let admin_secret = state
+        .admin_secret
+        .as_deref()
+        .ok_or("the admin key is missing from this network")?;
+    let local_id =
+        kimetsu_bus::SecretKey::from_bytes(&decode_hex_32(&state.endpoint_secret)?).public();
+    if endpoint_id == local_id {
+        return Err("the founder cannot remove their own endpoint".into());
+    }
+    let admin = RosterAdmin::from_secret_bytes(decode_hex_32(admin_secret)?);
+    let current = SignedRoster::open(&state.roster, &state.admin_public)?;
+    let document = admin.remove(&current, endpoint_id)?;
+    let roster = SignedRoster::open(&document, &state.admin_public)?;
+    rebuild_roster_trust(dir, &roster)?;
+    state.roster = document;
+    save_state(dir, &state)?;
+    write_secret_file(&dir.join("roster.json"), state.roster.as_bytes())?;
+    Ok(roster)
+}
+
 fn leave(dir: &Path) -> Result<bool, String> {
     let existed = state_path(dir).exists();
     for name in ["state.json", "trust.json", "roster.json", "presence.json"] {
@@ -821,12 +877,24 @@ async fn share(
     dir: &Path,
     workspace: &Path,
     session: &SessionOpts,
+    recipients: &[String],
     ready_file: Option<&Path>,
     refresh_interval: Duration,
 ) -> Result<(), String> {
-    let online = open_endpoint(dir, session).await?;
-    let (_, _, conn) =
+    let (_, config, conn) =
         kimetsu_brain::project::load_project(workspace).map_err(|err| err.to_string())?;
+    let allowed_recipients = if recipients.is_empty() {
+        config
+            .network
+            .recipients
+            .as_deref()
+            .map(|ids| parse_recipients(ids, "network.recipients"))
+            .transpose()?
+    } else {
+        Some(parse_recipients(recipients, "--recipient")?)
+    };
+    let online = open_endpoint(dir, session).await?;
+    online.endpoint.set_allowed_recipients(allowed_recipients);
     let mmap_size = conn
         .pragma_query_value(None, "mmap_size", |row| row.get::<_, i64>(0))
         .unwrap_or(0);
@@ -915,9 +983,18 @@ async fn share(
     } else {
         wait_for_stop().await;
     }
-    let _ = absorb_roster_file(dir, &online.state);
+    let _ = absorb_roster_file(dir);
     online.endpoint.close().await;
     Ok(())
+}
+
+fn parse_recipients(ids: &[String], source: &str) -> Result<BTreeSet<EndpointId>, String> {
+    ids.iter()
+        .map(|id| {
+            id.parse()
+                .map_err(|err| format!("{source}: invalid endpoint ID {id:?}: {err}"))
+        })
+        .collect()
 }
 
 async fn request(
@@ -954,9 +1031,7 @@ async fn request(
         }
         (online.endpoint, results)
     };
-    if results.iter().any(|peer| peer.status == PeerStatus::Ok) {
-        let _ = absorb_roster_file(dir, &online.state);
-    }
+    let _ = absorb_roster_file(dir);
     endpoint.close().await;
 
     if !results.iter().any(|peer| peer.status == PeerStatus::Ok) {
@@ -1236,8 +1311,7 @@ struct Online {
 }
 
 async fn open_endpoint(dir: &Path, session: &SessionOpts) -> Result<Online, String> {
-    let state = load_state(dir)?;
-    absorb_roster_file(dir, &state)?;
+    absorb_roster_file(dir)?;
     let state = load_state(dir)?;
     let secret = kimetsu_bus::SecretKey::from_bytes(&decode_hex_32(&state.endpoint_secret)?);
     let roster = SignedRoster::open(&state.roster, &state.admin_public)?;
@@ -1380,11 +1454,12 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
     result.map_err(|err| format!("{}: {err}", path.display()))
 }
 
-fn absorb_roster_file(dir: &Path, state: &StateFile) -> Result<(), String> {
+fn absorb_roster_file(dir: &Path) -> Result<(), String> {
     let path = dir.join("roster.json");
     let Ok(raw) = fs::read_to_string(&path) else {
         return Ok(());
     };
+    let mut state = load_state(dir)?;
     let current = SignedRoster::open(&state.roster, &state.admin_public)?;
     let Ok(incoming) = SignedRoster::open(&raw, &state.admin_public) else {
         return Ok(());
@@ -1396,10 +1471,17 @@ fn absorb_roster_file(dir: &Path, state: &StateFile) -> Result<(), String> {
         return Ok(());
     }
     refuse_wider_than_repo(&incoming)?;
-    let mut updated = load_state(dir)?;
-    updated.roster = incoming.document().to_string();
-    updated.group = incoming.group().to_string();
-    save_state(dir, &updated)?;
+    state.roster = incoming.document().to_string();
+    state.group = incoming.group().to_string();
+    if current
+        .endpoints()
+        .iter()
+        .any(|entry| !incoming.allows(entry.endpoint_id))
+    {
+        rebuild_roster_trust(dir, &incoming)?;
+        return save_state(dir, &state);
+    }
+    save_state(dir, &state)?;
     for entry in incoming.endpoints() {
         if entry.mounts.iter().all(|mount| *mount == MountLevel::Repo) {
             for public in &entry.signers {
@@ -1458,6 +1540,19 @@ fn trust_signer(dir: &Path, public_hex: &str) -> Result<(), String> {
         TrustStore::empty()
     };
     store.allow(public_hex, &[MountLevel::Repo])?;
+    store.save(&path)?;
+    tighten(path)
+}
+
+fn rebuild_roster_trust(dir: &Path, roster: &SignedRoster) -> Result<(), String> {
+    refuse_wider_than_repo(roster)?;
+    let mut store = TrustStore::empty();
+    for entry in roster.endpoints() {
+        for public in &entry.signers {
+            store.allow(public, &[MountLevel::Repo])?;
+        }
+    }
+    let path = dir.join("trust.json");
     store.save(&path)?;
     tighten(path)
 }
@@ -1862,12 +1957,14 @@ mod tests {
         let report = status_of(&guest).unwrap();
         assert!(report.joined);
         assert_eq!(report.group.as_deref(), Some("lab"));
+        let endpoint_id = report.endpoint_id.unwrap().parse().unwrap();
+        remove(&founder, endpoint_id).unwrap();
         assert!(leave(&guest).unwrap());
         assert!(!status_of(&guest).unwrap().joined);
         assert_eq!(
             ENDPOINT_BINDS.load(Ordering::SeqCst),
             before,
-            "invite, join, status, and leave must not bind"
+            "invite, join, status, remove, and leave must not bind"
         );
         let _ = fs::remove_dir_all(founder);
     }

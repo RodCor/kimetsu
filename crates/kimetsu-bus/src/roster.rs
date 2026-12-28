@@ -102,6 +102,28 @@ impl RosterAdmin {
         self.reissue(current, &endpoints)
     }
 
+    /// Admin-signed roster at the next generation without this endpoint.
+    pub fn remove(
+        &self,
+        current: &SignedRoster,
+        endpoint_id: EndpointId,
+    ) -> Result<String, String> {
+        self.require_admin(current)?;
+        if !current.allows(endpoint_id) {
+            return Err("endpoint is not on the roster".into());
+        }
+        if current.endpoints.len() == 1 {
+            return Err("cannot remove the last endpoint from the roster".into());
+        }
+        let remaining: Vec<_> = current
+            .endpoints
+            .iter()
+            .filter(|entry| entry.endpoint_id != endpoint_id)
+            .cloned()
+            .collect();
+        self.reissue(current, &remaining)
+    }
+
     /// Admin-signed roster at the next generation. An identical membership
     /// returns the current document. An empty list is rejected.
     pub fn reissue(
@@ -529,6 +551,29 @@ mod tests {
 
         let other = RosterAdmin::generate().unwrap();
         assert!(SignedRoster::open(&invited, &other.public_key_hex()).is_err());
+    }
+
+    #[test]
+    fn remove_requires_a_current_member_and_the_roster_admin() {
+        let admin = RosterAdmin::generate().unwrap();
+        let other = RosterAdmin::generate().unwrap();
+        let alice = iroh::SecretKey::generate().public();
+        let bob = iroh::SecretKey::generate().public();
+        let founder = RosterEndpoint::new(alice, &[MountLevel::Repo], None::<&str>).unwrap();
+        let guest = RosterEndpoint::new(bob, &[MountLevel::Repo], None::<&str>).unwrap();
+        let current = SignedRoster::open(
+            &admin.sign("lab", &[founder, guest]).unwrap(),
+            &admin.public_key_hex(),
+        )
+        .unwrap();
+        assert!(other.remove(&current, bob).unwrap_err().contains("admin"));
+        let document = admin.remove(&current, bob).unwrap();
+        let updated = SignedRoster::open(&document, &admin.public_key_hex()).unwrap();
+        assert_eq!(updated.generation(), current.generation() + 1);
+        assert!(updated.allows(alice));
+        assert!(!updated.allows(bob));
+        assert!(admin.remove(&updated, bob).unwrap_err().contains("not on"));
+        assert!(admin.remove(&updated, alice).unwrap_err().contains("last"));
     }
 
     #[test]

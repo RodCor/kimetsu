@@ -7,7 +7,7 @@
 //! function `kimetsu_sdk::import_signed_pack` forwards to. A directory
 //! sync batch is not a pack and is not accepted on this socket.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -117,6 +117,7 @@ struct RosterState {
 struct Inner {
     roster: Mutex<RosterState>,
     packs: Mutex<BTreeMap<String, StagedPack>>,
+    allowed_recipients: Mutex<Option<BTreeSet<EndpointId>>>,
     presence: PresenceStore,
     non_member_drops: AtomicU64,
     protocol_drops: AtomicU64,
@@ -199,6 +200,7 @@ impl BusEndpoint {
                 path: config.roster_path,
             }),
             packs: Mutex::new(BTreeMap::new()),
+            allowed_recipients: Mutex::new(None),
             presence: presence.clone(),
             non_member_drops: AtomicU64::new(0),
             protocol_drops: AtomicU64::new(0),
@@ -229,6 +231,12 @@ impl BusEndpoint {
 
     pub fn id(&self) -> EndpointId {
         self.router.endpoint().id()
+    }
+
+    /// Limit pack announcements and serving to these roster members.
+    /// None allows all roster members; an empty set allows none.
+    pub fn set_allowed_recipients(&self, recipients: Option<BTreeSet<EndpointId>>) {
+        *self.inner.allowed_recipients.lock().unwrap() = recipients;
     }
 
     pub fn stats(&self) -> BusStats {
@@ -873,6 +881,7 @@ impl Handler {
         let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let (mut send, mut recv) =
                 connection.accept_bi().await.map_err(|_| ServeClass::Done)?;
+            self.reload_saved_roster()?;
             self.handshake(&mut send, &mut recv, remote).await?;
             Ok((send, recv))
         })
@@ -880,9 +889,25 @@ impl Handler {
         .map_err(|_| ServeClass::Protocol)??;
         drop(permit);
 
-        self.serve_packs(&mut send, &mut recv).await?;
+        self.serve_packs(&mut send, &mut recv, remote).await?;
         let _ = send.finish();
         let _ = recv.read_to_end(1).await;
+        Ok(())
+    }
+
+    fn reload_saved_roster(&self) -> Result<(), ServeClass> {
+        let mut state = self.inner.roster.lock().map_err(|_| ServeClass::Done)?;
+        if let Some(path) = &state.path
+            && let Ok(raw) = std::fs::read_to_string(path)
+            && raw != state.roster.document()
+            && let Ok(saved) = SignedRoster::open(&raw, state.roster.admin_hex())
+            && matches!(state.roster.compare(&saved), RosterSupersede::IncomingWins)
+        {
+            state.roster = saved;
+        }
+        if !state.roster.allows(self.inner.endpoint_id) {
+            return Err(ServeClass::NonMember);
+        }
         Ok(())
     }
 
@@ -943,17 +968,30 @@ impl Handler {
             .map_err(|_| ServeClass::Done)
     }
 
+    fn allows_recipient(&self, remote: EndpointId) -> Result<bool, ServeClass> {
+        let recipients = self
+            .inner
+            .allowed_recipients
+            .lock()
+            .map_err(|_| ServeClass::Done)?;
+        Ok(recipients.as_ref().is_none_or(|ids| ids.contains(&remote)))
+    }
+
     async fn serve_packs(
         &self,
         send: &mut (impl tokio::io::AsyncWrite + Unpin),
         recv: &mut (impl tokio::io::AsyncRead + Unpin),
+        remote: EndpointId,
     ) -> Result<(), ServeClass> {
-        let announcements = {
+        let allowed = self.allows_recipient(remote)?;
+        let announcements = if allowed {
             let guard = self.inner.packs.lock().map_err(|_| ServeClass::Done)?;
             guard
                 .values()
                 .map(|staged| staged.announcement.clone())
                 .collect::<Vec<_>>()
+        } else {
+            Vec::new()
         };
         let encoded =
             protocol::encode_announcements(&announcements).map_err(|_| ServeClass::Done)?;
@@ -967,6 +1005,25 @@ impl Handler {
             Err(FrameError::Invalid(_)) => return Err(ServeClass::Protocol),
         };
         let digest = protocol::decode_digest(&body).map_err(|_| ServeClass::Protocol)?;
+        self.reload_saved_roster()?;
+        if !self
+            .inner
+            .roster
+            .lock()
+            .map_err(|_| ServeClass::Done)?
+            .roster
+            .allows(remote)
+        {
+            return Err(ServeClass::NonMember);
+        }
+        if !allowed || !self.allows_recipient(remote)? {
+            let reject = protocol::encode_reject("peer is not an allowed recipient for this repo")
+                .map_err(|_| ServeClass::Done)?;
+            protocol::write_frame(send, protocol::FRAME_REJECT, &reject)
+                .await
+                .map_err(|_| ServeClass::Done)?;
+            return Ok(());
+        }
         let gzip = {
             let guard = self.inner.packs.lock().map_err(|_| ServeClass::Done)?;
             guard.get(&digest).map(|staged| staged.gzip.clone())
