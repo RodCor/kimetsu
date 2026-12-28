@@ -141,6 +141,16 @@ allowlisted event-log batches, not an unsigned pack import, and it does not dial
 the bus. **[Kimetsu Remote](https://kimetsu.dev/docs/remote)** stays an HTTP
 checkpoint server and does not dial the bus either.
 
+After joining, run `kimetsu network sync --workspace /path/to/repo` to opt
+that workspace into automatic pulls while the command is running. It does
+not publish; use `network share` separately on publishing peers. Sync polls
+roster peers about every 30 seconds by default and backs off when a peer is
+unreachable. `network status --workspace /path/to/repo --json` and MCP's
+`kimetsu_network_status` report the workspace's last attempt, last success,
+errors, and that attempt's imported and quarantined counts per peer. Status
+and ordinary recall do not contact peers. A peer is stale after an error or
+if it has not synced successfully within three configured intervals.
+
 ---
 
 ## Benchmarks vs other memory systems
@@ -240,7 +250,7 @@ The files `scripts/experiments/e0/prepare_data.py`, `e0_eval.py`, and `summarize
 | `kimetsu resume` / `kimetsu checkpoint` | Pick up where the last session left off |
 | `kimetsu brain export` / `import` | Share brains: scrubbed packs, merge or replace, file or URL |
 | `kimetsu brain sync` | Offline directory replica of the allowlisted event log |
-| `kimetsu network` | Invite, join, share, or request signed repo packs. Off until you join |
+| `kimetsu network` | Invite, join, share, request, or opt in to workspace sync for signed repo packs |
 | `kimetsu brain skills` | Turn often-cited lessons into runnable skills |
 | `kimetsu brain insights` / `roi` | Is the brain helping, and did it pay for itself |
 | `kimetsu brain tune` | Self-tune retrieval against your own query history |

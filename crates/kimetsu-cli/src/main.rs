@@ -2283,6 +2283,10 @@ enum NetworkCommand {
     /// Listens until you press Ctrl-C. Only the repo mount is shared.
     /// Router port mapping stays off unless you pass `--map-ports`.
     Share(NetworkShareArgs),
+    /// Periodically pull repo memories into this workspace until Ctrl-C.
+    ///
+    /// Opt-in, pull-only: does not publish this workspace's memories.
+    Sync(NetworkSyncArgs),
     /// Fetch repo memories a peer is sharing right now.
     ///
     /// Checks the signature before anything is written. An unknown signer
@@ -2328,9 +2332,34 @@ struct NetworkStatusArgs {
     /// Where network keys live. Defaults to ~/.kimetsu/network.
     #[arg(long)]
     state_dir: Option<PathBuf>,
+    /// Workspace whose sync freshness to show. Defaults to the current repo.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
     /// Print JSON (`joined`, `listening`).
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct NetworkSyncArgs {
+    /// Repo that receives the packs. Defaults to the current directory.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    /// Where network keys live. Defaults to ~/.kimetsu/network.
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Restrict sync to these roster peers at explicit endpoint-id@host:port addresses.
+    #[arg(long)]
+    peer: Vec<String>,
+    /// Seconds between successful pulls, before jitter.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(2..=300))]
+    interval: u32,
+    /// IPv4 socket to bind, for example `127.0.0.1:0`.
+    #[arg(long)]
+    bind: Option<String>,
+    /// Do not discover or advertise on the LAN. Only explicit peers are dialed.
+    #[arg(long)]
+    no_mdns: bool,
 }
 
 #[derive(Debug, Args)]
