@@ -823,6 +823,118 @@ fn benchmark_multi_peer_pull() {
 }
 
 #[test]
+fn repo_pack_receipts_follow_the_destination_and_trust_policy() {
+    let network = TestNetwork::new();
+    let receiver = network.join("receiver");
+    let initial = "Birch markers identify the north trail";
+    let later = "Maple markers identify the south trail";
+    record(&network.alice.workspace, initial);
+    record(&network.alice.workspace, later);
+    let share = network.alice.share();
+    let pull = |root: &Path| json_output(receiver.request(root, &[&share.peer], false));
+    let workspace = &receiver.workspace;
+    let (_, _, conn) = project::load_project(workspace).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_later BEFORE INSERT ON memories
+         WHEN new.text = 'Maple markers identify the south trail'
+         BEGIN SELECT RAISE(ABORT, 'forced import failure'); END;",
+    )
+    .unwrap();
+    assert!(
+        !receiver
+            .request(workspace, &[&share.peer], false)
+            .status
+            .success()
+    );
+    assert_eq!(active_on(workspace, initial, MountLevel::Repo), 1);
+    assert_eq!(active_on(workspace, later, MountLevel::Repo), 0);
+    conn.execute_batch("DROP TRIGGER fail_later").unwrap();
+    assert_eq!(pull(workspace)["imported"], 1);
+
+    let (context, signer, digest): (String, String, String) = conn
+        .query_row(
+            "SELECT context, signer, digest FROM network_repo_pack_receipts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let trust_path = receiver.state.join("trust.json");
+    let mut policy = kimetsu_brain::signed_pack::TrustStore::load(&trust_path).unwrap();
+    let receipt = |root: &Path, trust: &kimetsu_brain::signed_pack::TrustStore| {
+        kimetsu_brain::mount::network_repo_pack_receipt(root, &context, trust, &signer, &digest)
+    };
+    assert_eq!(receipt(workspace, &policy), Some(2));
+    let paths = kimetsu_core::paths::ProjectPaths::at_root(workspace);
+    let lock = kimetsu_brain::lock::ProjectLock::acquire(&paths, "loopback test", None).unwrap();
+    assert_eq!(pull(workspace)["deduped"], 2);
+    drop(lock);
+    let reset = network.workspace("restored-before-import");
+    assert_eq!(receipt(&reset, &policy), None);
+    assert_eq!(pull(&reset)["imported"], 2);
+    policy.allow(&signer, &[MountLevel::Org]).unwrap();
+    assert_eq!(receipt(workspace, &policy), None);
+    policy.save(&trust_path).unwrap();
+    assert_eq!(pull(workspace)["deduped"], 2);
+    assert_eq!(receipt(workspace, &policy), Some(2));
+    let id: String = conn
+        .query_row(
+            "SELECT memory_id FROM memories WHERE text = ?1",
+            [initial],
+            |row| row.get(0),
+        )
+        .unwrap();
+    project::invalidate_memory(workspace, &id, None).unwrap();
+    assert_eq!(receipt(workspace, &policy), None);
+    assert_eq!(pull(workspace)["imported"], 1);
+}
+
+#[test]
+fn repo_pack_receipt_replaces_the_previous_roster_generation() {
+    let network = TestNetwork::new();
+    let receiver = network.join("receiver");
+    record(
+        &network.alice.workspace,
+        "Birch markers identify the north trail",
+    );
+    let share = network.alice.share();
+    let first = json_output(receiver.request(&receiver.workspace, &[&share.peer], false));
+    assert_eq!(first["imported"], 1);
+    let (_, _, conn) = project::load_project_readonly(&receiver.workspace).unwrap();
+    let receipts = || {
+        let mut stmt = conn
+            .prepare(
+                "SELECT context, digest, length(CAST(records AS BLOB))
+                      FROM network_repo_pack_receipts ORDER BY context",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, usize>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let original = receipts();
+    assert_eq!(original.len(), 1);
+    drop(share);
+    fs::remove_file(network.alice.state.join("ready.json")).unwrap();
+    let _member = network.join("new-member");
+    let share = network.alice.share();
+    let second = json_output(receiver.request(&receiver.workspace, &[&share.peer], false));
+    assert_eq!(second["digest"], first["digest"]);
+    assert_eq!(second["deduped"], 1);
+    let updated = receipts();
+    assert_eq!(updated.len(), 1, "{updated:?}");
+    assert_ne!(updated[0].0, original[0].0);
+    assert_eq!(updated[0].1, original[0].1);
+    assert_eq!(updated[0].2, original[0].2);
+}
+
+#[test]
 fn live_share_refreshes_after_recording_a_repo_fact() {
     let network = TestNetwork::new();
     let receiver = network.join("receiver");
