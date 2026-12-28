@@ -465,6 +465,105 @@ pub fn sync_conflict_count(conn: &Connection) -> KimetsuResult<i64> {
     Ok(n)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncConflict {
+    pub member_id: String,
+    pub predecessor_text: String,
+    pub predecessor_kind: String,
+    pub scope: String,
+    pub winner_id: Option<String>,
+    pub detected_at: String,
+    pub replacements: Vec<ConflictReplacement>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConflictReplacement {
+    pub memory_id: String,
+    pub text: Option<String>,
+    pub kind: Option<String>,
+    pub hlc: Option<String>,
+    pub peer: Option<String>,
+    pub signer: Option<String>,
+    pub pack_name: Option<String>,
+    pub origin: &'static str,
+    pub won: bool,
+}
+
+/// Inspect the recorded conflicts and current winner without replaying events.
+pub fn list_sync_conflicts(conn: &Connection, limit: usize) -> KimetsuResult<Vec<SyncConflict>> {
+    let mut stmt = conn.prepare(
+        "WITH recent AS (
+            SELECT member_id, survivor_a, survivor_b, detected_at
+            FROM sync_conflicts
+            ORDER BY detected_at DESC, member_id, survivor_a, survivor_b
+            LIMIT ?1
+        ), replacements AS (
+            SELECT recent.*, survivor_a AS survivor_id, 0 AS side FROM recent
+            UNION ALL
+            SELECT recent.*, survivor_b AS survivor_id, 1 AS side FROM recent
+        )
+        SELECT c.member_id, m.text, m.kind, m.scope, m.superseded_by, c.detected_at,
+               c.survivor_id, s.text, s.kind,
+               COALESCE(json_extract(e.payload_json, '$.source_hlc'), e.hlc),
+               COALESCE(json_extract(e.payload_json, '$.source_peer'),
+                        json_extract(s.provenance_snapshot_json, '$.peer')),
+               COALESCE(json_extract(e.payload_json, '$.source_signer'),
+                        json_extract(s.provenance_snapshot_json, '$.signer')),
+               json_extract(s.provenance_snapshot_json, '$.pack_name'), c.side
+        FROM replacements c
+        JOIN memories m ON m.memory_id = c.member_id
+        LEFT JOIN memories s ON s.memory_id = c.survivor_id
+        LEFT JOIN events e ON e.event_id = (
+            SELECT event_id FROM events
+            WHERE kind = 'memory.superseded'
+              AND json_extract(payload_json, '$.memory_id') = c.member_id
+              AND json_extract(payload_json, '$.survivor_id') = c.survivor_id
+            ORDER BY COALESCE(NULLIF(json_extract(payload_json, '$.source_hlc'), ''), hlc) DESC,
+                     hlc DESC, event_id DESC
+            LIMIT 1
+        )
+        ORDER BY c.detected_at DESC, c.member_id, c.survivor_a, c.survivor_b, c.side",
+    )?;
+    let mut rows = stmt.query([i64::try_from(limit).unwrap_or(i64::MAX)])?;
+    let mut conflicts: Vec<SyncConflict> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let memory_id: String = row.get(6)?;
+        let peer: Option<String> = row.get(10)?;
+        let signer: Option<String> = row.get(11)?;
+        let origin = if peer.is_some() || signer.is_some() {
+            "peer"
+        } else {
+            "local"
+        };
+        let winner_id: Option<String> = row.get(4)?;
+        let replacement = ConflictReplacement {
+            won: winner_id.as_deref() == Some(memory_id.as_str()),
+            memory_id,
+            text: row.get(7)?,
+            kind: row.get(8)?,
+            hlc: row.get(9)?,
+            peer,
+            signer,
+            pack_name: row.get(12)?,
+            origin,
+        };
+        if row.get::<_, i64>(13)? == 0 {
+            conflicts.push(SyncConflict {
+                member_id: row.get(0)?,
+                predecessor_text: row.get(1)?,
+                predecessor_kind: row.get(2)?,
+                scope: row.get(3)?,
+                winner_id,
+                detected_at: row.get(5)?,
+                replacements: vec![replacement],
+            });
+        } else if let Some(conflict) = conflicts.last_mut() {
+            conflict.replacements.push(replacement);
+        }
+    }
+    Ok(conflicts)
+}
+
 /// Read a JSONL batch file and import it.
 pub fn import_events_from_file(
     conn: &Connection,

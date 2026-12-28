@@ -241,6 +241,7 @@ pub fn import_pack(
         Some(&PackRef {
             name: Some("f0".into()),
             version: Some("1".into()),
+            ..PackRef::default()
         }),
         quarantine,
     )
@@ -358,28 +359,32 @@ pub fn import_signed_pack(
         quarantine,
         trust,
         None,
+        None,
     )
 }
 
-/// Import a verified Network delivery, allowing a future Repo pull to reuse
-/// the result for this peer and roster.
-/// The receipt context is `roster_id:local_endpoint:peer_endpoint`.
-pub fn import_network_repo_pack(
+/// Import a Network delivery and record the authenticated endpoint.
+/// A receipt context (`roster_id:local_endpoint:peer_endpoint`) is used only
+/// for announced repo packs, so a future pull can reuse the result.
+pub fn import_network_pack(
     start: &Path,
     grants: &MountGrants,
     bytes: &[u8],
+    destination: MountLevel,
     trust: &TrustStore,
-    receipt_context: &str,
+    peer: &str,
+    receipt_context: Option<&str>,
 ) -> KimetsuResult<ImportSummary> {
     import_signed_pack_inner(
         start,
         grants,
         bytes,
-        MountLevel::Repo,
+        destination,
         false,
         false,
         trust,
-        Some(receipt_context),
+        Some(peer),
+        receipt_context,
     )
 }
 
@@ -392,6 +397,7 @@ fn import_signed_pack_inner(
     replace: bool,
     quarantine: bool,
     trust: &TrustStore,
+    peer: Option<&str>,
     receipt_context: Option<&str>,
 ) -> KimetsuResult<ImportSummary> {
     let json = signed_pack::decode_pack_bytes(bytes)?;
@@ -423,6 +429,8 @@ fn import_signed_pack_inner(
         Some(&PackRef {
             name: verified.name.clone(),
             version: verified.version.clone(),
+            signer: Some(verified.signer_hex.clone()),
+            peer: peer.map(str::to_owned),
         }),
         quarantine,
         writer.as_ref(),
@@ -434,6 +442,8 @@ fn import_signed_pack_inner(
             start,
             destination,
             &verified.supersedes,
+            Some(&verified.signer_hex),
+            peer,
             writer.as_ref(),
         )?;
         summary.superseded += applied.superseded;
@@ -442,6 +452,7 @@ fn import_signed_pack_inner(
     // Supersede links can be no-ops until another pack installs a missing
     // predecessor. Quarantined packs have not entered the destination corpus.
     if let Some(context) = receipt_context
+        && destination == MountLevel::Repo
         && let Some(writer) = &writer
         && !quarantine
         && verified.supersedes.is_empty()
@@ -1274,7 +1285,16 @@ mod tests {
             );
 
             let into_right = import(&right, &left_pack);
-            let into_left = import(&left, &right_pack);
+            let into_left = import_network_pack(
+                &left,
+                &grants,
+                &right_pack,
+                MountLevel::Repo,
+                &trust,
+                "right-peer",
+                None,
+            )
+            .unwrap();
             assert_eq!(into_right.conflicts, 1, "{into_right:?}");
             assert_eq!(into_left.conflicts, 1, "{into_left:?}");
             assert_eq!(successor_of(&left, predecessor).as_deref(), Some(later));
@@ -1284,6 +1304,52 @@ mod tests {
                 assert_eq!(crate::sync::sync_conflict_count(&conn).unwrap(), 1);
                 assert_eq!(superseded_events(root), 2);
             }
+            let signer_hex = signer.public_key_hex();
+            let inspect = |root: &Path, remote: &str, peer: Option<&str>| {
+                let (_, _, conn) = project::load_project_readonly(root).unwrap();
+                let conflicts = crate::sync::list_sync_conflicts(&conn, 50).unwrap();
+                assert_eq!(conflicts.len(), 1);
+                assert!(
+                    crate::sync::list_sync_conflicts(&conn, 0)
+                        .unwrap()
+                        .is_empty()
+                );
+                let conflict = &conflicts[0];
+                assert_eq!(conflict.predecessor_text, predecessor);
+                assert_eq!(conflict.replacements.len(), 2);
+                for replacement in &conflict.replacements {
+                    let text = replacement.text.as_deref().unwrap();
+                    assert_eq!(replacement.won, text == later);
+                    assert_eq!(
+                        conflict.winner_id.as_deref() == Some(replacement.memory_id.as_str()),
+                        replacement.won
+                    );
+                    assert!(replacement.hlc.is_some());
+                    if text == remote {
+                        assert_eq!(replacement.origin, "peer");
+                        assert_eq!(replacement.signer.as_deref(), Some(signer_hex.as_str()));
+                        assert_eq!(replacement.peer.as_deref(), peer);
+                        let provenance: String = conn
+                            .query_row(
+                                "SELECT provenance_snapshot_json FROM memories WHERE memory_id = ?1",
+                                [&replacement.memory_id],
+                                |row| row.get(0),
+                            )
+                            .unwrap();
+                        let provenance: serde_json::Value =
+                            serde_json::from_str(&provenance).unwrap();
+                        assert_eq!(provenance["signer"], signer_hex);
+                        assert_eq!(provenance["peer"].as_str(), peer);
+                    } else {
+                        assert_eq!(replacement.origin, "local");
+                        assert!(replacement.signer.is_none());
+                        assert!(replacement.peer.is_none());
+                    }
+                }
+                serde_json::to_value(conflicts).unwrap()
+            };
+            let before = inspect(&left, later, Some("right-peer"));
+            inspect(&right, earlier, None);
 
             let again = import(&left, &right_pack);
             assert_eq!(
@@ -1302,6 +1368,7 @@ mod tests {
                 1,
                 "rebuild must keep the conflict row"
             );
+            assert_eq!(inspect(&left, later, Some("right-peer")), before);
 
             std::fs::remove_dir_all(&left).ok();
             std::fs::remove_dir_all(&right).ok();

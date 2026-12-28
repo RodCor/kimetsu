@@ -241,6 +241,35 @@ async fn peers_exchange_disagreeing_supersedes_and_record_one_conflict() {
     assert_eq!(successor_of(&bob_root, predecessor).as_deref(), Some(later));
     assert_eq!(conflict_count(&alice_root), 1);
     assert_eq!(conflict_count(&bob_root), 1);
+    for (root, remote, local, endpoint) in [
+        (&alice_root, later, earlier, bob_addr.id),
+        (&bob_root, earlier, later, alice_addr.id),
+    ] {
+        let (_, _, conn) = project::load_project_readonly(root).unwrap();
+        let conflicts = kimetsu_brain::sync::list_sync_conflicts(&conn, 50).unwrap();
+        let [conflict] = conflicts.as_slice() else {
+            panic!("expected one conflict: {conflicts:?}");
+        };
+        assert_eq!(conflict.predecessor_text, predecessor);
+        assert_eq!(conflict.replacements.len(), 2);
+        let replacement_for = |text: &str| {
+            conflict
+                .replacements
+                .iter()
+                .find(|replacement| replacement.text.as_deref() == Some(text))
+                .unwrap()
+        };
+        let peer_replacement = replacement_for(remote);
+        assert_eq!(peer_replacement.origin, "peer");
+        assert_eq!(peer_replacement.peer, Some(endpoint.to_string()));
+        assert_eq!(peer_replacement.signer, Some(built.signer.public_key_hex()));
+        assert_eq!(peer_replacement.won, remote == later);
+        let local_replacement = replacement_for(local);
+        assert_eq!(local_replacement.origin, "local");
+        assert!(local_replacement.peer.is_none());
+        assert!(local_replacement.signer.is_none());
+        assert_eq!(local_replacement.won, local == later);
+    }
     assert_eq!(superseded_events(&alice_root), 2);
     assert_eq!(
         alice.roster_generation(),

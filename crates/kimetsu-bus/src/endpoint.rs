@@ -566,27 +566,22 @@ impl BusEndpoint {
         #[cfg(test)]
         let _import_timer =
             pull_profile::Timer::start(|stages, elapsed| stages.signed_import = elapsed);
-        if announcement.is_some() {
-            let context = self
-                .receipt_context(peer, &fetched.signer_hex)
-                .ok_or("roster does not let the peer serve that repo pack signer")?;
-            return kimetsu_brain::mount::import_network_repo_pack(
-                &request.brain,
-                &request.grants,
-                &fetched.gzip,
-                &request.trust,
-                &context,
+        let context = if announcement.is_some() {
+            Some(
+                self.receipt_context(peer, &fetched.signer_hex)
+                    .ok_or("roster does not let the peer serve that repo pack signer")?,
             )
-            .map_err(|err| err.to_string());
-        }
-        kimetsu_brain::mount::import_signed_pack(
+        } else {
+            None
+        };
+        kimetsu_brain::mount::import_network_pack(
             &request.brain,
             &request.grants,
             &fetched.gzip,
             request.destination,
-            false,
-            false,
             &request.trust,
+            &peer.to_string(),
+            context.as_deref(),
         )
         .map_err(|err| err.to_string())
     }
