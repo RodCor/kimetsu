@@ -2347,21 +2347,24 @@ struct NetworkShareArgs {
     /// Do not announce this machine on the local network.
     #[arg(long)]
     no_mdns: bool,
+    /// Operator-managed HTTP(S) relay for cross-subnet connections. Repeatable; off by default.
+    #[arg(long, value_name = "URL")]
+    relay: Vec<String>,
     /// Ask the router to open a UDP port (UPnP / NAT-PMP). Off by default.
     #[arg(long)]
     map_ports: bool,
     /// Seconds between checking for repo changes. Use 0 for a fixed snapshot.
     #[arg(long, default_value_t = 2)]
     refresh_interval: u32,
-    /// Write `{endpoint_id, dial, peer, digest}` here when a snapshot is published.
+    /// Write `{endpoint_id, dial, peer, digest}` (and configured relays) when ready.
     #[arg(long)]
     ready_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 struct NetworkRequestArgs {
-    /// Sharer's `endpoint-id@host:port` line. Repeat to pull from multiple peers.
-    /// Without it, local discovery is used.
+    /// Sharer's `endpoint-id@host:port`, or just `endpoint-id` with --relay. Repeatable.
+    /// Without it, use roster peers via local discovery or a configured relay.
     #[arg(long)]
     peer: Vec<String>,
     /// Pull from all eligible peers and report empty or failed requests separately.
@@ -2379,6 +2382,9 @@ struct NetworkRequestArgs {
     /// Do not look for peers on the local network.
     #[arg(long)]
     no_mdns: bool,
+    /// Operator-managed HTTP(S) relay for cross-subnet connections. Repeatable; off by default.
+    #[arg(long, value_name = "URL")]
+    relay: Vec<String>,
     /// Ask the router to open a UDP port (UPnP / NAT-PMP). Off by default.
     #[arg(long)]
     map_ports: bool,
@@ -2407,6 +2413,7 @@ fn install_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
 }
 
