@@ -505,11 +505,10 @@ pub fn list_sync_conflicts(conn: &Connection, limit: usize) -> KimetsuResult<Vec
         SELECT c.member_id, m.text, m.kind, m.scope, m.superseded_by, c.detected_at,
                c.survivor_id, s.text, s.kind,
                COALESCE(json_extract(e.payload_json, '$.source_hlc'), e.hlc),
-               COALESCE(json_extract(e.payload_json, '$.source_peer'),
-                        json_extract(s.provenance_snapshot_json, '$.peer')),
-               COALESCE(json_extract(e.payload_json, '$.source_signer'),
-                        json_extract(s.provenance_snapshot_json, '$.signer')),
-               json_extract(s.provenance_snapshot_json, '$.pack_name'), c.side
+               json_extract(e.payload_json, '$.source_peer'),
+               json_extract(e.payload_json, '$.source_signer'),
+               json_extract(s.provenance_snapshot_json, '$.pack_name'), c.side,
+               json_extract(e.payload_json, '$.source_hlc') IS NOT NULL
         FROM replacements c
         JOIN memories m ON m.memory_id = c.member_id
         LEFT JOIN memories s ON s.memory_id = c.survivor_id
@@ -530,7 +529,8 @@ pub fn list_sync_conflicts(conn: &Connection, limit: usize) -> KimetsuResult<Vec
         let memory_id: String = row.get(6)?;
         let peer: Option<String> = row.get(10)?;
         let signer: Option<String> = row.get(11)?;
-        let origin = if peer.is_some() || signer.is_some() {
+        let is_federated: bool = row.get(14)?;
+        let origin = if is_federated || peer.is_some() || signer.is_some() {
             "peer"
         } else {
             "local"
@@ -1409,6 +1409,62 @@ mod tests {
             )
             .unwrap();
         assert_eq!(winner.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn conflict_origin_describes_the_supersede_not_the_survivor_import() {
+        let conn = make_conn();
+        let run = RunId::new();
+        let fact = |id: &str, text: &str, provenance: serde_json::Value| {
+            Event::new(
+                run,
+                "memory.accepted",
+                json!({
+                    "memory_id": id, "text": text, "scope": "repo", "kind": "fact",
+                    "provenance_snapshot": provenance
+                }),
+            )
+        };
+        apply_events(
+            &conn,
+            &[
+                fact("m", "original", json!({})),
+                fact(
+                    "s1",
+                    "local choice",
+                    json!({"pack_name": "imported facts", "peer": "importer", "signer": "key"}),
+                ),
+                fact("s2", "remote choice", json!({})),
+                Event::new(
+                    run,
+                    "memory.superseded",
+                    json!({"memory_id": "m", "survivor_id": "s1"}),
+                ),
+                Event::new(
+                    run,
+                    "memory.superseded",
+                    json!({"memory_id": "m", "survivor_id": "s2", "source_hlc": "1:1"}),
+                ),
+            ],
+        )
+        .unwrap();
+        let conflicts = list_sync_conflicts(&conn, 50).unwrap();
+        let [conflict] = conflicts.as_slice() else {
+            panic!("expected one conflict: {conflicts:?}");
+        };
+        let [local, remote] = conflict.replacements.as_slice() else {
+            panic!("expected two replacements: {conflict:?}");
+        };
+        assert_eq!(local.memory_id, "s1");
+        assert_eq!(local.origin, "local");
+        assert_eq!(local.pack_name.as_deref(), Some("imported facts"));
+        assert_eq!(remote.memory_id, "s2");
+        assert_eq!(remote.origin, "peer");
+        assert_eq!(remote.hlc.as_deref(), Some("1:1"));
+        for replacement in [local, remote] {
+            assert!(replacement.peer.is_none());
+            assert!(replacement.signer.is_none());
+        }
     }
 
     #[test]

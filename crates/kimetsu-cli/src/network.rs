@@ -502,6 +502,8 @@ fn cmd_conflicts(args: NetworkConflictsArgs) -> Result<(), String> {
                 } else if let Some(signer) = replacement.signer {
                     let short: String = signer.chars().take(12).collect();
                     format!("signer {short}")
+                } else if replacement.origin == "peer" {
+                    "unknown peer".to_string()
                 } else {
                     "local".to_string()
                 };
